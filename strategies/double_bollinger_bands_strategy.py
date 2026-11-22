@@ -33,10 +33,34 @@ class DoubleBollingerBandsStrategy(StrategyBase):
     def set_candles(self, ohlcv):
         self.ohlcv = ohlcv
 
+    LEVERAGE = 10  # a alavancagem que usas (margem isolada)
+    MAX_LEV_ATIVO = 10  # alavancagem MÁXIMA do ativo na Hyperliquid. Se não souberes, usa um valor baixo (é mais conservador)
+    SL_CAP_PCT = 0.03  # teto absoluto do SL (3% do preço)
+    LIQ_FRACTION = 0.5  # o SL tem de ficar a <= 50% da distância à liquidação
+    SL_WINDOW = 24  # velas fechadas onde procuras o extremo (6h em velas de 15 min)
+    SL_BUFFER_ATR = 0.25  # folga além do extremo
+    SL_MIN_ATR = 1.0  # distância mínima do SL ao preço, em ATR
+    TP_R = 2.0  # TP em múltiplos do risco
+
+    def liq_distance(self, leverage, max_leverage, side):
+        mmr = 1.0 / (2.0 * max_leverage)
+        return (1.0 / leverage - mmr) / (1.0 - mmr * side)
+
+    def atr_wilder(self, highs, lows, closes, period=14):
+        if len(closes) < period + 1:
+            return 0.0
+        tr = [highs[0] - lows[0]]
+        for i in range(1, len(closes)):
+            tr.append(max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1])))
+        atr = sum(tr[:period]) / period
+        for t in tr[period:]:
+            atr = (atr * (period - 1) + t) / period
+        return atr
+
     def set_higher_timeframe_candles(self, ohlcv_higher: OhlcvWrapper):
         self.ohlcv_higher = ohlcv_higher
 
-    async def get_signal(self) -> SignalResult:
+    async def get_signal_(self) -> SignalResult:
         last_closed_candle = self.ohlcv.get_last_closed_candle()
         supertrend, trend, upperband, lowerband, supertrend_smooth, _, _ = self.indicators.supertrend()
         ema_cross_signal = DoubleBollingerBandsStrategy.build_signal(self.indicators, self.ohlcv)
@@ -65,6 +89,40 @@ class DoubleBollingerBandsStrategy(StrategyBase):
 
         return SignalResult(signal, sl, tp)
 
+    async def get_signal(self) -> SignalResult:
+        last_closed_candle = self.ohlcv.get_last_closed_candle()
+        ema_cross_signal = DoubleBollingerBandsStrategy.build_signal(self.indicators, self.ohlcv)
+        signal = ema_cross_signal[-2]
+
+        if signal not in (Signal.BUY, Signal.SELL):
+            return SignalResult(signal, None, None)
+
+        close = last_closed_candle.close
+        side = 1 if signal == Signal.BUY else -1
+
+        # só velas FECHADAS: assumo que a última da lista está em formação.
+        # Se a tua lista já só tem velas fechadas, remove os [:-1].
+        highs = list(self.ohlcv.highs)[:-1]
+        lows = list(self.ohlcv.lows)[:-1]
+        closes = list(self.ohlcv.closes)[:-1]
+
+        atr = 2.0 * self.atr_wilder(highs, lows, closes, 14)  # aproxima o ATR de 1h a partir de velas de 15 min
+        if atr <= 0:
+            return SignalResult(Signal.HOLD, None, None)
+
+        if side == 1:
+            sl = min(min(lows[-self.SL_WINDOW:]) - self.SL_BUFFER_ATR * atr, close - self.SL_MIN_ATR * atr)
+        else:
+            sl = max(max(highs[-self.SL_WINDOW:]) + self.SL_BUFFER_ATR * atr, close + self.SL_MIN_ATR * atr)
+
+        risk = abs(close - sl)
+        max_pct = min(self.SL_CAP_PCT, self.LIQ_FRACTION * self.liq_distance(self.LEVERAGE, self.MAX_LEV_ATIVO, side))
+        if risk / close > max_pct:
+            return SignalResult(Signal.HOLD, None, None)
+
+        tp = close + side * self.TP_R * risk
+        return SignalResult(signal, sl, tp)
+
     @staticmethod
     def build_signal(indicators: IndicatorsUtils, ohlcv: OhlcvWrapper, trailing_n=3):
         closes = ohlcv.closes
@@ -84,6 +142,9 @@ class DoubleBollingerBandsStrategy(StrategyBase):
         trend_signal = [Signal.HOLD] * n
         double_bb = indicators.double_bb_rsi_logic()
         rsi, rsi_ema = indicators.rsi()
+
+
+
         bb20_up = double_bb['bbshort_up']
         bb20_low = double_bb['bbshort_low']
         bb20_mid = double_bb['bbshort_mid']
@@ -95,10 +156,14 @@ class DoubleBollingerBandsStrategy(StrategyBase):
 
         atr_pct = indicators.get_normalized_atr_series(atr)
         window = max(3, int(MAX_WINDOW * atr_pct[-1]))
+        #window = 20
         for i in range(1, n):
             current_signal = Signal.HOLD
 
             # 2. Condições de Momentum do RSI
+            #rsi_bullish = (rsi[i] > rsi_ema[i]) and (rsi[i] > 55)
+            #rsi_bearish = (rsi[i] < rsi_ema[i]) and (rsi[i] < 45)
+
             rsi_bullish = (rsi[i] > rsi_ema[i]) and (rsi[i] > 55)
             rsi_bearish = (rsi[i] < rsi_ema[i]) and (rsi[i] < 45)
 

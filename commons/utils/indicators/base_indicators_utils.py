@@ -1272,3 +1272,22 @@ class BaseIndicatorsUtils:
                 er[i] = 0
 
         return er
+
+    def efficiency_ratio(self, period: int = 10) -> list[float]:
+        """
+        Calcula o Kaufman's Efficiency Ratio (ER).
+        Variará sempre entre 0 (mercado puramente lateral/ruído) e 1 (tendência perfeita em linha reta).
+        """
+        s = pd.Series(self.closes)
+
+        # 1. Numerador: Movimento líquido absoluto entre a vela atual e há 'period' velas atrás
+        net_change = (s - s.shift(period)).abs()
+
+        # 2. Denominador: Soma dos movimentos absolutos vela a vela na mesma janela (o caminho ziguezagueante)
+        sum_changes = s.diff().abs().rolling(window=period).sum()
+
+        # 3. Cálculo do ER (protegendo contra divisão por zero se o mercado estiver totalmente congelado)
+        er = net_change / sum_changes
+        er = er.fillna(0.0)
+
+        return er.tolist()
