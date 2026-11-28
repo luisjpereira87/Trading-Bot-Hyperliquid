@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 
 from commons.enums.mode_enum import ModeEnum
 from commons.enums.signal_enum import Signal
@@ -11,7 +12,7 @@ from trading_bot.exchange_base import ExchangeBase
 from trading_bot.exchange_client import ExchangeClient
 
 
-class CrossEmaStrategy(StrategyBase):
+class CrossEmaNewStrategy(StrategyBase):
 
     def __init__(self, exchange: ExchangeBase):
         super().__init__()
@@ -38,334 +39,375 @@ class CrossEmaStrategy(StrategyBase):
     def set_higher_timeframe_candles(self, ohlcv_higher: OhlcvWrapper):
         self.ohlcv_higher = ohlcv_higher
 
-    async def get_signal(self) -> SignalResult:
+    LEVERAGE = 10  # a alavancagem que usas (margem isolada)
+    MAX_LEV_ATIVO = 10  # alavancagem MÁXIMA do ativo na Hyperliquid. Se não souberes, usa um valor baixo (é mais conservador)
+    SL_CAP_PCT = 0.03  # teto absoluto do SL (3% do preço)
+    LIQ_FRACTION = 0.5  # o SL tem de ficar a <= 50% da distância à liquidação
+    SL_WINDOW = 24  # velas fechadas onde procuras o extremo (6h em velas de 15 min)
+    SL_BUFFER_ATR = 0.25  # folga além do extremo
+    SL_MIN_ATR = 1.0  # distância mínima do SL ao preço, em ATR
+    TP_R = 2.0  # TP em múltiplos do risco
 
-        last_closed_candle = self.ohlcv.get_last_closed_candle()
-        supertrend, trend, upperband, lowerband, supertrend_smooth,_,_ = self.indicators.supertrend()
-        ema_cross_signal = CrossEmaStrategy.build_signal(self.indicators, self.ohlcv)
+    def liq_distance(self, leverage, max_leverage, side):
+        mmr = 1.0 / (2.0 * max_leverage)
+        return (1.0 / leverage - mmr) / (1.0 - mmr * side)
 
-        signal = ema_cross_signal[-2]
-        close = last_closed_candle.close
-        closes = self.ohlcv.closes
+    def atr_wilder(self, highs, lows, closes, period=14):
+        if len(closes) < period + 1:
+            return 0.0
+        tr = [highs[0] - lows[0]]
+        for i in range(1, len(closes)):
+            tr.append(max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1])))
+        atr = sum(tr[:period]) / period
+        for t in tr[period:]:
+            atr = (atr * (period - 1) + t) / period
+        return atr
 
-        lookback = 10
+    def calculate_retest_sl_tp(
+            self,
+            signal: Signal,
+            entry_price: float,
+            recent_lows: list[float],
+            recent_highs: list[float],
+            atr_value: float,
+            buffer_atr: float = 0.2,
+            max_sl_pct: float = 1.5,
+            rr_target: float = 2.0,
+    ):
+        buffer = min(atr_value * buffer_atr, entry_price * (max_sl_pct / 100.0) * 0.25)
+        max_dist = entry_price * (max_sl_pct / 100.0)
+
         if signal == Signal.BUY:
-            sl = min(lowerband[-lookback:])  # SL no ponto mais baixo da banda
-            tp = max(upperband[-lookback:]) + (max(upperband[-lookback:]) - sl) * 0.5
+            structural_sl = min(recent_lows) - buffer
+            sl_dist = entry_price - structural_sl
+
+            # Se o SL estrutural ficar demasiado longe (ex.: vela gigante), invalida ou corta no teto
+            if sl_dist <= 0 or sl_dist > max_dist:
+                return None, None
+
+            tp_price = entry_price + (sl_dist * rr_target)
+            return structural_sl, tp_price
 
         elif signal == Signal.SELL:
-            #sl = upperband[-2]
-            sl = max(upperband[-lookback:])  # SL no ponto mais alto da banda
-            tp = min(lowerband[-lookback:]) - (sl - min(lowerband[-lookback:])) * 0.5
+            structural_sl = max(recent_highs) + buffer
+            sl_dist = structural_sl - entry_price
 
-        else:
+            if sl_dist <= 0 or sl_dist > max_dist:
+                return None, None
+
+            tp_price = entry_price - (sl_dist * rr_target)
+            return structural_sl, tp_price
+
+        return None, None
+
+    async def get_signal_(self, lookback: int = 6) -> SignalResult:
+        last_closed_candle = self.ohlcv.get_last_closed_candle()
+        ema_cross_signal = CrossEmaNewStrategy.build_signal(self.indicators, self.ohlcv)
+
+        signal = ema_cross_signal[-2]
+
+        if signal not in (Signal.BUY, Signal.SELL):
             return SignalResult(signal, None, None)
-        
-        # valida relação risco/benefício
-        risk = abs(close - sl)
-        reward = abs(tp - close)
 
-        if (signal == Signal.BUY or signal == Signal.SELL) and  reward < risk:
-            # ajusta SL e TP dinamicamente
-            sl_adjusted = close - (risk * 0.5) if signal == Signal.BUY else close + (risk * 0.5)
-            tp_adjusted = close + (reward * 1.5) if signal == Signal.BUY else close - (reward * 1.5)
+        entry_price = last_closed_candle.close
 
-            return SignalResult(signal, sl, tp_adjusted)
+        # Usa apenas uma janela curta recente antes/na confirmação (evita mínimos/máximos históricos)
+        highs = self.ohlcv.highs[-1 - lookback: -1]
+        lows = self.ohlcv.lows[-1 - lookback: -1]
+
+        if not highs or not lows:
+            return SignalResult(Signal.HOLD, None, None)
+
+        atr = self.indicators.atr()
+        sl, tp = self.calculate_retest_sl_tp(signal, entry_price, lows, highs, atr[-2])
+
+        # Se o SL estrutural ficar fora dos limites (ex.: candle gigante), cancela o sinal
+        if sl is None or tp is None:
+            return SignalResult(Signal.HOLD, None, None)
 
         return SignalResult(signal, sl, tp)
-    
+
+    async def get_signal(self) -> SignalResult:
+        last_closed_candle = self.ohlcv.get_last_closed_candle()
+        #ema_cross_signal,_ = self.indicators.analyze_candles_history(0.8)
+        ema_cross_signal = CrossEmaNewStrategy.build_signal(self.indicators, self.ohlcv)
+        signal = ema_cross_signal[-2]
+
+        if signal not in (Signal.BUY, Signal.SELL):
+            return SignalResult(signal, None, None)
+
+        close = last_closed_candle.close
+        side = 1 if signal == Signal.BUY else -1
+
+        # só velas FECHADAS: assumo que a última da lista está em formação.
+        # Se a tua lista já só tem velas fechadas, remove os [:-1].
+        highs = list(self.ohlcv.highs)[:-1]
+        lows = list(self.ohlcv.lows)[:-1]
+        closes = list(self.ohlcv.closes)[:-1]
+
+        atr = 2.0 * self.atr_wilder(highs, lows, closes, 14)  # aproxima o ATR de 1h a partir de velas de 15 min
+        if atr <= 0:
+            return SignalResult(Signal.HOLD, None, None)
+
+        if side == 1:
+            sl = min(min(lows[-self.SL_WINDOW:]) - self.SL_BUFFER_ATR * atr, close - self.SL_MIN_ATR * atr)
+        else:
+            sl = max(max(highs[-self.SL_WINDOW:]) + self.SL_BUFFER_ATR * atr, close + self.SL_MIN_ATR * atr)
+
+        risk = abs(close - sl)
+        max_pct = min(self.SL_CAP_PCT, self.LIQ_FRACTION * self.liq_distance(self.LEVERAGE, self.MAX_LEV_ATIVO, side))
+        if risk / close > max_pct:
+            return SignalResult(Signal.HOLD, None, None)
+
+        tp = close + side * self.TP_R * risk
+        return SignalResult(signal, sl, tp)
+
     @staticmethod
-    def build_signal(indicators: IndicatorsUtils, ohlcv: OhlcvWrapper, trailing_n = 3):
+    def build_signal(
+            indicators: IndicatorsUtils,
+            ohlcv: OhlcvWrapper,
+            trailing_n=3,
+            confirm_mode="break_close",
+            required_candles=2,
+    ):
+        """
+        Motor de Sinais Institucional:
+        1. Filtro Macro (EMA 200 vs EMA 800)
+        2. Breakout inicial
+        3. Reteste Hierárquico (800 -> 200 -> 50) -> Confirmação configurável ('consecutive' | 'break_close')
+        """
+        if confirm_mode not in ("consecutive", "break_close"):
+            raise ValueError(f"confirm_mode inválido: {confirm_mode}. Usa 'consecutive' ou 'break_close'.")
+
         closes = ohlcv.closes
+        opens = ohlcv.opens
+        highs = ohlcv.highs
+        lows = ohlcv.lows
         n = len(closes)
 
         trend_signal = [Signal.HOLD] * n
 
-        last_signal = None
-        active_trend = None
-        active_fast_trend = None
-        active_macro_trend = None
-
-        ema200 = indicators.ema(200)
+        ema20 = indicators.ema(20)
         ema50 = indicators.ema(50)
-        ema21 = indicators.ema(21)
-        ema9 = indicators.ema(9)
-        psar = indicators.psar()
-        atr = indicators.atr()
-        lateral = indicators.detect_low_volatility()
-        rsi = indicators.rsi()
-        stoch_k, stoch_d = indicators.stochastic()
+        ema200 = indicators.ema(200)
+        ema800 = indicators.ema(800)
 
-        entry_price = 0
-        profits = []
-        min_profit_threshold = 0.001
-        cross_index = None
-        current_profit_pct = None
-        cross_age = 0
-        cross_age_fast = 0
-        cross_index_fast = None
-        cross_age_macro = 0
-        cross_index_macro = None
+        # Pré-calcular slopes
+        ema800_slope = CrossEmaNewStrategy.calculate_ols_slope(ema800, window=20)
+        ema200_slope = CrossEmaNewStrategy.calculate_ols_slope(ema200, window=14)
+        ema50_slope = CrossEmaNewStrategy.calculate_ols_slope(ema50, window=10)
 
-        for i in range(1, n):
+        # Estados da máquina
+        retest_direction = None  # 'LONG' ou 'SHORT' (aguarda reteste)
+        confirming_active = False  # True após reteste detetado
+        consecutive_fav_candles = 0  # Usado em 'consecutive'
+        awaiting_signal_candle = False  # Usado em 'break_close'
+        signal_candle_close = None  # Referência da Vela 1 em 'break_close'
 
-            current_signal = None
+        bars_since_breakout = 0
+        bars_since_retest = 0
 
-            # Calcula lucro atual
-            if last_signal == Signal.BUY:
-                current_profit_pct = (closes[i] - entry_price) / entry_price
-                profits.append(current_profit_pct)
-                
-            elif last_signal == Signal.SELL:  # SELL
-                current_profit_pct = (entry_price - closes[i]) / entry_price
-                profits.append(current_profit_pct)
-            
-            # ---------------------------------------------------------
-            # → NOVA CHAMADA AO MÉTODO DE EXIT LOGIC
-            # ---------------------------------------------------------
-            current_signal = CrossEmaStrategy.check_exit_signal(
-                last_signal=last_signal,
-                profits=profits,
-                current_profit_pct=current_profit_pct,
-                psar_value=psar[i],
-                close_value=closes[i],
-                trailing_n=trailing_n,
-                min_profit_threshold=min_profit_threshold
-            )
-            
-            # --- Detecção de tendência via EMA ---
-            active_trend, cross_index, cross_age, mid_signal = CrossEmaStrategy.analyze_ema_trend(
-                indicators,
-                [ema21, ema50, ema200],
-                psar,
-                closes,
-                atr,
-                active_trend,
-                cross_index,
-                cross_age,
-                i
+        max_retest_bars = 20  # Janela máxima para retestar após breakout
+        max_confirm_bars = 5  # Janela máxima após reteste para confirmar entrada
+
+        def reset_confirm_state():
+            nonlocal confirming_active, consecutive_fav_candles, awaiting_signal_candle, signal_candle_close, bars_since_retest
+            confirming_active = False
+            consecutive_fav_candles = 0
+            awaiting_signal_candle = False
+            signal_candle_close = None
+            bars_since_retest = 0
+
+        def reset_all():
+            nonlocal retest_direction, bars_since_breakout
+            retest_direction = None
+            bars_since_breakout = 0
+            reset_confirm_state()
+
+        for i in range(max(800, 14), n):
+            current_signal = Signal.HOLD
+
+            # ==========================================
+            # CAMADA 1: FILTROS MACRO
+            # ==========================================
+            spread = abs(ema200[i] - ema800[i])
+            spread_pct = (spread / ema800[i]) * 100
+            min_macro_slope = 0.02
+
+            is_macro_bullish = (
+                    ema200[i] > ema800[i]
+                    and spread_pct > 1.5
+                # and ema200_slope[i] > min_macro_slope
             )
 
-            active_fast_trend, cross_index_fast, cross_age_fast, fast_signal = CrossEmaStrategy.analyze_ema_trend(
-                indicators,
-                [ema9, ema21, ema50, ema200],
-                psar,
-                closes,
-                atr,
-                active_fast_trend,
-                cross_index_fast,
-                cross_age_fast,
-                i
+            is_macro_bearish = (
+                    ema200[i] < ema800[i]
+                    and spread_pct > 1.5
+                # and ema200_slope[i] < -min_macro_slope
             )
 
-            active_macro_trend, cross_index_macro, cross_age_macro, macro_signal = CrossEmaStrategy.analyze_ema_trend(
-                indicators,
-                [ema50, ema200],
-                psar,
-                closes,
-                atr,
-                active_macro_trend,
-                cross_index_macro,
-                cross_age_macro,
-                i
-            )
-            
-            if fast_signal:
-                current_signal = fast_signal
-            if mid_signal:
-                current_signal = mid_signal
-            elif macro_signal:
-                current_signal = macro_signal
+            if not is_macro_bullish and not is_macro_bearish:
+                reset_all()
+                continue
 
+            if retest_direction == 'LONG' and not is_macro_bullish:
+                reset_all()
+                continue
+            if retest_direction == 'SHORT' and not is_macro_bearish:
+                reset_all()
+                continue
 
-            if lateral[i] and current_signal != Signal.CLOSE:
-                current_signal = None
+            # ==========================================
+            # CAMADA 2: GATILHOS TÁTICOS (Breakout)
+            # ==========================================
+            if retest_direction is None and not confirming_active:
+                if is_macro_bullish and closes[i] > highs[i - 1]:
+                    retest_direction = 'LONG'
+                    bars_since_breakout = 0
+                    continue
 
-            if current_signal is not None and current_signal != last_signal:
+                elif is_macro_bearish and closes[i] < lows[i - 1]:
+                    retest_direction = 'SHORT'
+                    bars_since_breakout = 0
+                    continue
 
-                if trend_signal[i-1] == Signal.CLOSE:
-                    last_signal = None
+            # ==========================================
+            # CAMADA 3A: DETEÇÃO DE RETESTE HIERÁRQUICO (800 -> 200 -> 50)
+            # ==========================================
+            if retest_direction is not None and not confirming_active:
+                bars_since_breakout += 1
 
-                trend_signal[i] = current_signal
-                last_signal = current_signal
-                entry_price = closes[i]
-                active_trend = None
-                profits = []
+                if bars_since_breakout > max_retest_bars:
+                    reset_all()
+                    continue
+
+                lower_wick = closes[i] - lows[i]
+                upper_wick = highs[i] - closes[i]
+                retest_detected = False
+
+                if retest_direction == 'LONG':
+                    if lows[i] <= ema800[i] <= highs[i] and ema800_slope[i] > 0 and closes[i] > ema800[i]:
+                        retest_detected = True
+                    elif lows[i] <= ema200[i] <= highs[i] and ema200_slope[i] > 0.01 and closes[i] > ema200[i]:
+                        retest_detected = True
+                    else:
+                        ema_spread_pct = abs(ema20[i] - ema50[i]) / ema50[i] * 100
+                        if ema_spread_pct >= 0.3:
+                            touched_ema50 = lows[i] <= ema50[i] <= highs[i]
+                            ema50_defended = ema50_slope[i] > 0.01
+                            price_rejected = (closes[i] > ema50[i]) and (lower_wick > upper_wick)
+                            if touched_ema50 and ema50_defended and price_rejected:
+                                retest_detected = True
+
+                elif retest_direction == 'SHORT':
+                    if lows[i] <= ema800[i] <= highs[i] and ema800_slope[i] < 0 and closes[i] < ema800[i]:
+                        retest_detected = True
+                    elif lows[i] <= ema200[i] <= highs[i] and ema200_slope[i] < -0.01 and closes[i] < ema200[i]:
+                        retest_detected = True
+                    else:
+                        ema_spread_pct = abs(ema20[i] - ema50[i]) / ema50[i] * 100
+                        if ema_spread_pct >= 0.3:
+                            touched_ema50 = lows[i] <= ema50[i] <= highs[i]
+                            ema50_defended = ema50_slope[i] < -0.01
+                            price_rejected = (closes[i] < ema50[i]) and (upper_wick > lower_wick)
+                            if touched_ema50 and ema50_defended and price_rejected:
+                                retest_detected = True
+
+                if retest_detected:
+                    confirming_active = True
+                    consecutive_fav_candles = 0
+                    awaiting_signal_candle = True
+                    signal_candle_close = None
+                    bars_since_retest = 0
+                    trend_signal[i] = current_signal
+                    continue
+
+            # ==========================================
+            # CAMADA 3B: CONFIRMAÇÃO PÓS-RETESTE
+            # ==========================================
+            elif confirming_active:
+                bars_since_retest += 1
+
+                if bars_since_retest > max_confirm_bars:
+                    reset_all()
+                    continue
+
+                if retest_direction == 'LONG':
+                    is_green = closes[i] > opens[i]
+
+                    if confirm_mode == "consecutive":
+                        if is_green:
+                            consecutive_fav_candles += 1
+                            if consecutive_fav_candles >= required_candles:
+                                current_signal = Signal.BUY
+                                reset_all()
+                        else:
+                            consecutive_fav_candles = 0
+
+                    elif confirm_mode == "break_close":
+                        if awaiting_signal_candle:
+                            if is_green:
+                                signal_candle_close = closes[i]
+                                awaiting_signal_candle = False
+                        else:
+                            if is_green and closes[i] > signal_candle_close:
+                                current_signal = Signal.BUY
+                                reset_all()
+                            elif is_green:
+                                signal_candle_close = closes[i]
+                            else:
+                                awaiting_signal_candle = True
+                                signal_candle_close = None
+
+                elif retest_direction == 'SHORT':
+                    is_red = closes[i] < opens[i]
+
+                    if confirm_mode == "consecutive":
+                        if is_red:
+                            consecutive_fav_candles += 1
+                            if consecutive_fav_candles >= required_candles:
+                                current_signal = Signal.SELL
+                                reset_all()
+                        else:
+                            consecutive_fav_candles = 0
+
+                    elif confirm_mode == "break_close":
+                        if awaiting_signal_candle:
+                            if is_red:
+                                signal_candle_close = closes[i]
+                                awaiting_signal_candle = False
+                        else:
+                            if is_red and closes[i] < signal_candle_close:
+                                current_signal = Signal.SELL
+                                reset_all()
+                            elif is_red:
+                                signal_candle_close = closes[i]
+                            else:
+                                awaiting_signal_candle = True
+                                signal_candle_close = None
+
+            trend_signal[i] = current_signal
 
         return trend_signal
-    
+
     @staticmethod
-    def analyze_ema_trend(
-        indicators: IndicatorsUtils,
-        emas: list[list[float]],
-        psar: list[float],
-        closes: list[float],
-        atr: list[float],
-        active_trend: Signal | None,
-        cross_index: int | None,
-        cross_age: int,
-        i: int,
-        mode: ModeEnum = ModeEnum.CONSERVATIVE
-    ) -> tuple[Signal | None, int | None, int, Signal | None]:
-        
-        fast = emas[0]
-        slow = emas[1]
-
-        # 1. Detectar cruzamento
-        prev_diff = fast[i-1] - slow[i-1]
-        curr_diff = fast[i] - slow[i]
-
-        if prev_diff <= 0 and curr_diff > 0:
-            active_trend = Signal.BUY
-            cross_index = i
-            cross_age = 0
-        elif prev_diff >= 0 and curr_diff < 0:
-            active_trend = Signal.SELL
-            cross_index = i
-            cross_age = 0
-
-        # 2. Atualizar idade do cruzamento
-        if cross_index is not None:
-            cross_age += 1
-
-        # 3. Calcular spread normalizado
-        spread = abs(fast[i] - slow[i])
-        spread_pct = spread / closes[i]
-
-        # 4. Volatilidade mínima necessária
-        _, _, ema_spread = indicators.get_volatility_profile(atr)
-
-        spread_pct_aux = spread_pct > ema_spread
-        if mode == ModeEnum.AGGRESSIVE:
-            spread_pct_aux = True
-
-        # 5. Criar sinal
-        buy_signal = (
-            active_trend == Signal.BUY
-            and spread_pct_aux
-            and CrossEmaStrategy.are_emas_ordered(emas, i, Signal.BUY)
-            and closes[i] > psar[i]
-            and cross_age < 10
-        )
-
-        sell_signal = (
-            active_trend == Signal.SELL
-            and spread_pct_aux
-            and CrossEmaStrategy.are_emas_ordered(emas, i, Signal.SELL)
-            and closes[i] < psar[i]
-            and cross_age < 10
-        )
-
-        if buy_signal:
-            final_signal = Signal.BUY
-        elif sell_signal:
-            final_signal = Signal.SELL
-        else:
-            final_signal = None
-
-        return active_trend, cross_index, cross_age, final_signal
-    
-    @staticmethod
-    def are_emas_ordered(emas: list[list[float]], i: int, signal: Signal, min_diff_pct=0.0001):
+    def calculate_ols_slope(series: list, window: int = 14) -> list:
         """
-        direction = "up"  → ema1 < ema2 < ema3 ...
-        direction = "down" → ema1 > ema2 > ema3 ...
+        Calcula o coeficiente angular (slope) da regressão linear móvel
+        para uma lista de valores (ex: EMA) ao longo de uma janela temporal.
         """
-        for a, b in zip(emas, emas[1:]):
-            pa = a[i]
-            pb = b[i]
+        s = pd.Series(series)
+        slopes = [0.0] * len(series)
 
-            # Evita EMAs encostadas (mercado enrolado)
-            if abs(pa - pb) < pa * min_diff_pct:
-                return False
+        # Usamos rolling para calcular a regressão linear de forma rápida
+        # O polyfit(1) devolve [slope, intercept]
+        for i in range(window - 1, len(series)):
+            y = s.iloc[i - window + 1: i + 1].values
+            if np.isnan(y).any():
+                continue
+            x = np.arange(window)
+            # polyfit de grau 1 ajusta uma linha reta y = mx + b
+            slope, _ = np.polyfit(x, y, 1)
+            slopes[i] = slope
 
-            if signal == Signal.BUY and not (pa > pb):
-                return False
-
-            if signal == Signal.SELL and not (pa < pb):
-                return False
-
-        return True
-
-    
-    @staticmethod
-    def check_exit_signal(
-        last_signal: Signal | None,
-        profits: list[float],
-        current_profit_pct: float| None,
-        psar_value: float,
-        close_value: float,
-        trailing_n: int,
-        min_profit_threshold: float
-    ):
-        """
-        Avalia se deve sair da posição com base nas condições de exit logic.
-        Retorna Signal.CLOSE ou None.
-        """
-
-        # Se não há posição aberta → nada a fazer
-        if last_signal not in (Signal.BUY, Signal.SELL) or current_profit_pct is None:
-            return None
-
-        # --------------------------
-        # 1. EXIT: Trailing profit descendente + PSAR
-        # --------------------------
-        if len(profits) >= trailing_n and current_profit_pct > min_profit_threshold:
-            # últimos N profits estão sempre a descer
-            if all(profits[-k] < profits[-(k+1)] for k in range(1, trailing_n)):
-                # validação pelo PSAR
-                if (psar_value < close_value and last_signal == Signal.SELL) or \
-                (psar_value > close_value and last_signal == Signal.BUY):
-                    return Signal.CLOSE
-
-        # --------------------------
-        # 2. EXIT: Mercado sem direção
-        # --------------------------
-        profit_pos = sum(1 for x in profits if x > 0)
-        profit_neg = sum(1 for x in profits if x < 0)
-
-        if len(profits) >= trailing_n and profit_neg >= profit_pos and current_profit_pct > min_profit_threshold:
-            return Signal.CLOSE
-
-        return None
-    
-    @staticmethod
-    def get_rsi_stoch_signal(rsi: list[float], stoch_k: list[float], stoch_d: list[float], i: int, stoch_oversold=20, stoch_overbought=80, rsi_oversold=30, rsi_overbought=70):
-        """
-        Gera sinal baseado na lógica:
-        - VENDA: RSI > 50 e Stoch K cruza para baixo D
-        - COMPRA: RSI < 50 e Stoch K cruza para cima D
-        
-        Os arrays devem ter o mesmo tamanho.
-        Retorna Signal.BUY, Signal.SELL ou None.
-        """
-
-        # Últimos valores
-        rsi_now = rsi[i]
-        k_now = stoch_k[i]
-        d_now = stoch_d[i]
-
-        # Valores anteriores (para detectar cruzamento)
-        k_prev = stoch_k[i - 1]
-        d_prev = stoch_d[i - 1]
-        rsi_prev = rsi[i - 1]
-
-        # ----------------------------
-        #  COMPRA
-        # ----------------------------
-        # RSI < 50 → mercado já está fraco/baixo
-        # K cruza para cima de D → momentum a inverter para cima
-        if k_prev < d_prev and k_now > d_now:
-            if k_now < stoch_oversold and rsi_now < rsi_oversold:
-                return Signal.BUY
-
-        # ----------------------------
-        #  VENDA
-        # ----------------------------
-        # RSI > 50 → mercado esticado para cima
-        # K cruza para baixo de D → momentum a inverter para baixo
-        if k_prev > d_prev and k_now < d_now:
-            if k_now > stoch_overbought and rsi_now > rsi_overbought:
-                return Signal.SELL
-
-        return None
+        return slopes

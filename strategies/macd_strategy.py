@@ -11,7 +11,7 @@ from trading_bot.exchange_base import ExchangeBase
 from trading_bot.exchange_client import ExchangeClient
 
 
-class DoubleBollingerBandsStrategy(StrategyBase):
+class MacdStrategy(StrategyBase):
 
     def __init__(self, exchange: ExchangeBase):
         super().__init__()
@@ -63,7 +63,7 @@ class DoubleBollingerBandsStrategy(StrategyBase):
     async def get_signal_(self) -> SignalResult:
         last_closed_candle = self.ohlcv.get_last_closed_candle()
         supertrend, trend, upperband, lowerband, supertrend_smooth, _, _ = self.indicators.supertrend()
-        ema_cross_signal = DoubleBollingerBandsStrategy.build_signal(self.indicators, self.ohlcv)
+        ema_cross_signal = MacdStrategy.build_signal(self.indicators, self.ohlcv)
 
         signal = ema_cross_signal[-2]
         close = last_closed_candle.close
@@ -91,7 +91,7 @@ class DoubleBollingerBandsStrategy(StrategyBase):
 
     async def get_signal(self) -> SignalResult:
         last_closed_candle = self.ohlcv.get_last_closed_candle()
-        ema_cross_signal = DoubleBollingerBandsStrategy.build_signal(self.indicators, self.ohlcv)
+        ema_cross_signal = MacdStrategy.build_signal(self.indicators, self.ohlcv)
         signal = ema_cross_signal[-2]
 
         if signal not in (Signal.BUY, Signal.SELL):
@@ -129,86 +129,25 @@ class DoubleBollingerBandsStrategy(StrategyBase):
         lows = ohlcv.lows
         highs= ohlcv.highs
         n = len(closes)
-
-        # Variáveis de controlo da máquina de estados
-        waiting_buy = False
-        buy_timer = 0
-
-        waiting_sell = False
-        sell_timer = 0
-
-        MAX_WINDOW = 20  # Janela máxima de 3 a 4 candles para o RSI alinhar
-
         trend_signal = [Signal.HOLD] * n
-        double_bb = indicators.double_bb_rsi_logic()
-        rsi, rsi_ema = indicators.rsi(21, 21)
 
+        # 1. Indicadores
 
-
-        bb20_up = double_bb['bbshort_up']
-        bb20_low = double_bb['bbshort_low']
-        bb20_mid = double_bb['bbshort_mid']
-        bb80_up = double_bb['bblong_up']
-        bb80_low = double_bb['bblong_low']
-        bb80_mid = double_bb['bblong_mid']
-        signals = double_bb['signals']
-        atr = indicators.atr()
-
-        atr_pct = indicators.get_normalized_atr_series(atr)
-        window = max(3, int(MAX_WINDOW * atr_pct[-1]))
-        #window = 10
+        # SHA para cores das velas
+        trend_sha, o2, h2, l2, c2 = indicators.smoothed_heikin_ashi(len1=34, len2=34)
+        # MACD para os sinais em bruto
+        ha_o, ha_c, signal, _ = indicators.standardized_macd_ha(fast=12, slow=26, sig_len=9)
+        ema200 = indicators.ema(200)
         for i in range(2, n):
             current_signal = Signal.HOLD
 
-            # 2. Condições de Momentum do RSI
-            rsi_bullish = (rsi[i] > rsi_ema[i]) and (rsi[i-1] > rsi_ema[i-1]) and (rsi[i-2] > rsi_ema[i-2])
-            rsi_bearish = (rsi[i] < rsi_ema[i]) and (rsi[i-1] < rsi_ema[i-1]) and (rsi[i-2] < rsi_ema[i-2])
+            # Cruzamento de ALTA em bruto
+            if ha_c[i] > signal[i] and ha_c[i - 1] <= signal[i - 1] and signal[i] < -100:
+                current_signal = Signal.BUY
 
-            # ==========================================
-            # 🟢 MÁQUINA DE ESTADOS: COMPRA (LONG)
-            # ==========================================
-            if not waiting_buy and not waiting_sell:
-                # Passo 1: O preço furou a banda inferior do timeframe maior
-                if signals[i] == 1:
-                    waiting_buy = True
-                    buy_timer = 0
-
-            elif waiting_buy:
-                buy_timer += 1
-
-                # Passo 2: O RSI posicionou-se a favor dentro da janela de 3-4 candles?
-                if rsi_bullish:
-                    current_signal = Signal.BUY
-                    waiting_buy = False
-                    buy_timer = 0
-
-                # Passo 3: Se passaram mais de 4 candles e o RSI não confirmou, expira (ficou lateral)
-                elif buy_timer >= window:
-                    waiting_buy = False
-                    buy_timer = 0
-
-            # ==========================================
-            # 🔴 MÁQUINA DE ESTADOS: VENDA (SHORT)
-            # ==========================================
-            if not waiting_sell and not waiting_buy:
-                # Passo 1: O preço furou a banda superior do timeframe maior
-                if signals[i] == -1:
-                    waiting_sell = True
-                    sell_timer = 0
-
-            elif waiting_sell:
-                sell_timer += 1
-
-                # Passo 2: O RSI posicionou-se a favor dentro da janela
-                if rsi_bearish:
-                    current_signal = Signal.SELL
-                    waiting_sell = False
-                    sell_timer = 0
-
-                # Passo 3: Expiração por tempo
-                elif sell_timer >= window:
-                    waiting_sell = False
-                    sell_timer = 0
+            # Cruzamento de BAIXA em bruto
+            elif ha_c[i] < signal[i] and ha_c[i - 1] >= signal[i - 1]and signal[i] > 100:
+                current_signal = Signal.SELL
 
             trend_signal[i] = current_signal
 

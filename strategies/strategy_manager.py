@@ -5,9 +5,11 @@ from commons.utils.ohlcv_wrapper import OhlcvWrapper
 from strategies.cross_ema_linear_regression_strategy import \
     CrossEmaLinearRegressionStrategy
 from strategies.cross_ema_strategy import CrossEmaStrategy
+from strategies.cross_ema_strategy_new import CrossEmaNewStrategy
 from strategies.donchian_strategy import DonchianStrategy
 from strategies.double_bollinger_bands_strategy import DoubleBollingerBandsStrategy
 from strategies.luxalgo_supertrend_strategy import LuxAlgoSupertrendStrategy
+from strategies.macd_strategy import MacdStrategy
 from strategies.ml_strategy import MLModelType, MLStrategy
 from trading_bot.exchange_base import ExchangeBase
 
@@ -46,6 +48,10 @@ class StrategyManager(StrategyBase):
             self.strategy = DonchianStrategy(self.exchange)
         elif self.name == StrategyEnum.DOUBLE_BOLLINGER_BANDS:
             self.strategy = DoubleBollingerBandsStrategy(self.exchange)
+        elif self.name == StrategyEnum.MACD:
+            self.strategy = MacdStrategy(self.exchange)
+        elif self.name == StrategyEnum.CROSS_EMA_NEW:
+            self.strategy = CrossEmaNewStrategy(self.exchange)
         else:
             raise ValueError(f"Estratégia '{self.name}' não reconhecida.")
 

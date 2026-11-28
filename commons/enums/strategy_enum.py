@@ -13,3 +13,5 @@ class StrategyEnum(Enum):
     CROSS_EMA_LINEAR_REGRESSION = 'cross_ema_linear_regression'
     DONCHIAN = 'donchian'
     DOUBLE_BOLLINGER_BANDS = 'double_bollinger_bands'
+    MACD = 'macd'
+    CROSS_EMA_NEW = 'cross_ema_new'
