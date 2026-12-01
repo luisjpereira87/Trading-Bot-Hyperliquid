@@ -31,9 +31,9 @@ SIZING = "fixo"                               # "fixo": nocional constante (como
 NOTIONAL_USDC = 3000                          # nocional por trade = margem por ativo x alavancagem (só para SIZING = "fixo")
                                               # ex.: 30% de 3000 = 900 de margem x 10x = 9000. AJUSTA ao teu bot
 RISK_USDC = 10                                # 1% de 1000 USDC por trade (só para SIZING = "risco")
-ESTRATEGIA = "bb_rsi"                        # "reteste" (EMA) | "bb_rsi" (extremo Bollinger + gatilho RSI)
+ESTRATEGIA = "pares"                        # "reteste" (EMA) | "bb_rsi" (BB20 vs BB80 + RSI) | "bb_mtf" (indicador Flux Charts + RSI) | "harmonico" (zigzag + padrões; PARAMS_BB={"leak": True} reproduz o look-ahead do Pine v2) | "pares" (arbitragem estatística entre 2 ativos)
 MODO_BB = "ambos"                             # só para "bb_rsi": "ambos" | "so_gatilho" | "so_zona" (mede cada parte)
-PARAMS_BB = {"zone_def": "preco_fora_ambas"}                                 # só para "bb_rsi": ex. {"zone_window": 48, "bb_k": 2.0, "rsi_period": 14}
+PARAMS_BB = {}                                # só para "bb_rsi": ex. {"zone_window": 48, "bb_k": 2.0, "rsi_period": 14}
 LISTAR_TRADES = None                           # ex.: ("ETH/USDC:USDC", "momentum + escada [vela]"): lista os trades simulados
 COMPARAR_SAIDAS = True                        # compara as regras de saída do bot com SL/TP fixos
 VARIANTES_SAIDA = {                           # nome: parâmetros do quick_eval_exits
@@ -64,6 +64,23 @@ ENTRADAS = {                                  # nome: filtros do exhaustion_filt
     "er>=0.25": {"min_er": 0.25},
     "er>=0.20 + slope>=2": {"min_er": 0.20, "min_slope_atr": 2.0},
 }
+ENTRADAS_BB = {"todas": {}}                   # para "bb_rsi": os filtros de tendência do reteste não se aplicam
+SCANS_BB = {                                  # para "bb_rsi": medidas e limiares com o sinal da reversão
+    "slope_atr": [-2.0, -1.0, 0.0, 1.0],      # negativo = a EMA anda CONTRA o trade (contra-tendência)
+    "ext_atr": [-4.0, -2.0, 0.0, 2.0],        # negativo = preço do lado oposto à EMA lenta
+    "er": [0.02, 0.05, 0.10],
+    "regime_age_h": [24, 72, 120],
+}
+PARES = [("ETH/USDC:USDC", "BTC/USDC:USDC"), ("SOL/USDC:USDC", "ETH/USDC:USDC"), ("SOL/USDC:USDC", "BTC/USDC:USDC")]
+PARES_JANELA = 2880                           # velas (30 dias) da regressão móvel (hedge ratio) e do z-score
+PARES_Z_IN = [1.5, 2.0, 2.5, 3.0]             # limiares de entrada: mostra-os todos para veres a robustez
+PARES_Z_OUT = 0.0                             # sai quando o z volta a este valor
+PARES_Z_STOP = 3.5                            # stop: o z afasta-se ainda mais
+PARES_MAX_HOLD = 288                          # saída por tempo (velas; 288 = 3 dias)
+PARES_NOCIONAL_A = 3000                       # nocional da perna A (a perna B = beta x este valor)
+COMPARAR_CONFIRMACOES = True                  # só para "bb_mtf": compara as confirmações lado a lado
+ATRASOS_CONTROLO = [3, 6, 10, 16]             # controlo: entra no sinal + N velas, sem confirmar nada
+CONFIRMACOES = ["rsi", "rsi_vira", "preco_max_anterior", "fecho_dentro_banda", "ema_curta", "kalman_vira"]
 MOSTRAR_TABELAS_SAIDAS = True                 # False = só o RESUMO final
 MIN_TRADES_CAND = 50                          # critérios do RESUMO de candidatas
 MIN_ATIVOS_POS = 2
@@ -193,7 +210,7 @@ def preparar(klines):
 
 
 # ------------------------------------------------------------- saídas
-def comparar_saidas(ativos):
+def comparar_saidas(ativos, entradas):
     """Corre as regras de saída do bot sobre os mesmos sinais (uma posição de cada vez por
     ativo) e compara o PnL em USDC com SL/TP fixos, para vários filtros de entrada."""
     print("\n" + "=" * 112)
@@ -202,7 +219,7 @@ def comparar_saidas(ativos):
           "(o resultado real fica algures entre os dois)")
     nomes = [x.split("/")[0] for x in ativos]
     resultados = []
-    for nome_ent, filtro in ENTRADAS.items():
+    for nome_ent, filtro in entradas.items():
         filtrados = {}
         for simbolo, (d, s, sl, tp) in ativos.items():
             if filtro:
@@ -291,19 +308,151 @@ def listar_trades(ativos, simbolo, nome_var):
               f"entrada {t['entrada']:.2f} saída {t['saida']:.2f} {t['motivo']:9} PnL {pnl_usdc(t):+7.1f}")
 
 
+def comparar_confirmacoes(ativos):
+    """Mesmas entradas (zona do indicador) e mesmas saídas (SL/TP fixos), só muda a confirmação.
+    A linha 'sem confirmação' entra no sinal do indicador: serve para ver se a confirmação FILTRA
+    falsos positivos (acerto e expectância mais altos) ou só atrasa a entrada."""
+    print("\n" + "=" * 130)
+    print("CONFIRMAÇÕES LADO A LADO: mesma zona, mesmas saídas (SL/TP fixos), uma posição de cada vez por ativo, PnL em USDC")
+    print(f"{'confirmação':26} {'trades':>6} {'acerto':>6} {'p/ empatar':>10} {'ganho/perda':>11} {'exp_R':>7} "
+          f"{'PnL':>7} {'DD %saldo':>9} {'1ª metade':>9} {'2ª metade':>9} {'atraso':>6}")
+    linhas = ([("sem confirmação", dict(mode="so_zona"))]
+              + [(f"controlo: sinal + {n} velas", dict(mode="so_zona", zone_delay=n)) for n in ATRASOS_CONTROLO]
+              + [(c, dict(mode="ambos", confirm=c)) for c in CONFIRMACOES])
+    for nome, kw in linhas:
+        todos, at_soma, at_n = [], 0.0, 0
+        for simbolo, (d, *_resto) in ativos.items():
+            params = {**PARAMS_BB, **kw}
+            s, sl, tp = m.analyze_candles_bb_mtf(d, cost_roundtrip_pct=COST_ROUNDTRIP, **params)
+            r = m.quick_eval_exits(d.opens, d.highs, d.lows, d.closes, s, sl, tp, fee=FEE, slippage=SLIPPAGE,
+                                   buy=Signal.BUY, sell=Signal.SELL, momentum=False, ladder=False,
+                                   tp_after_ladder=None)
+            for t in r["trades"]:
+                t["pnl"] = pnl_usdc(t)
+                t["metade"] = 1 if t["i"] < len(d.closes) / 2 else 2
+            todos += r["trades"]
+            f = d.last_funnel
+            if kw["mode"] == "ambos" and f.get("atraso_medio") is not None:
+                at_soma += f["atraso_medio"] * f["signals"]
+                at_n += f["signals"]
+        if not todos:
+            print(f"{nome:26} sem trades")
+            continue
+        n_t = len(todos)
+        wins = [t["R"] for t in todos if t["R"] > 0]
+        loss = [-t["R"] for t in todos if t["R"] <= 0]
+        aw = sum(wins) / len(wins) if wins else 0.0
+        al = sum(loss) / len(loss) if loss else 0.0
+        empate = al / (aw + al) if (aw + al) > 0 else 0.0
+        cum = peak = dd = 0.0
+        for t in sorted(todos, key=lambda t: t["i"] + t["barras"]):
+            cum += t["pnl"]
+            peak = max(peak, cum)
+            dd = max(dd, peak - cum)
+        h1 = sum(t["pnl"] for t in todos if t["metade"] == 1)
+        h2 = sum(t["pnl"] for t in todos if t["metade"] == 2)
+        atraso = f"{at_soma / at_n:.1f}" if at_n else str(kw.get("zone_delay", 0))
+        aviso = "  (poucos trades)" if n_t < 30 else ""
+        print(f"{nome:26} {n_t:6d} {len(wins) / n_t:6.0%} {empate:10.0%} {aw:5.2f}R/{al:4.2f}R {sum(t['R'] for t in todos) / n_t:+6.2f}R "
+              f"{sum(t['pnl'] for t in todos):>+7,.0f} {dd / CAPITAL_USDC:9.0%} {h1:>+9,.0f} {h2:>+9,.0f} {atraso:>6}{aviso}")
+    print("acerto = % de trades em lucro | p/ empatar = acerto mínimo para não perder, dado o ganho e a perda médios "
+          "| atraso = velas entre o sinal do indicador e a entrada")
+    print("CONTROLO: as linhas 'sinal + N velas' esperam sem confirmar. Uma confirmação só acrescenta informação "
+          "se bater o controlo com atraso parecido.")
+    print("LEITURA: o acerto só conta se estiver ACIMA de 'p/ empatar' e a expectância for positiva. "
+          "Com ~100 trades, diferenças de acerto abaixo de ~10 pontos são ruído.")
+
+
+def executar_pares():
+    """Pairs trading sobre o spread log(A) - beta*log(B): beta e z-score por regressão móvel (só passado),
+    entrada/saída na abertura da vela seguinte, custos das 4 execuções. Mostra o resultado por par e z_in."""
+    import statistics
+    simbolos = sorted({s for par in PARES for s in par})
+    dados = {s: preparar(carregar_klines(s))[0] for s in simbolos}
+    comuns = set(dados[simbolos[0]].ts)
+    for s in simbolos[1:]:
+        comuns &= set(dados[s].ts)
+    comuns = sorted(comuns)
+    alin = {}
+    for s, d in dados.items():
+        idx = {t: i for i, t in enumerate(d.ts)}
+        alin[s] = ([d.opens[idx[t]] for t in comuns], [d.closes[idx[t]] for t in comuns])
+    n = len(comuns)
+    iso = lambda ms: datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d")
+    print(f"\nPARES: {n} velas comuns de {iso(comuns[0])} a {iso(comuns[-1])} | janela {PARES_JANELA} velas | "
+          f"z_out {PARES_Z_OUT} | stop z {PARES_Z_STOP} | tempo máx. {PARES_MAX_HOLD} velas | nocional da perna A {PARES_NOCIONAL_A}")
+    print("Custos: comissão e slippage nas 4 execuções (2 pernas, entrada e saída). Funding NÃO está modelado.")
+    tudo = {z: [] for z in PARES_Z_IN}
+    cab = (f"  {'z_in':>5} {'trades':>6} {'acerto':>6} {'bruto/trade':>11} {'custo/trade':>11} {'líq. total':>10} "
+           f"{'DD %saldo':>9} {'1ª metade':>9} {'2ª metade':>9} {'saídas rev/stop/tempo':>22} {'dur. h':>6}")
+    linha = lambda z, tr: (
+        f"  {z:5.1f} {len(tr):6d} {sum(1 for t in tr if t['pnl'] > 0) / len(tr):6.0%} "
+        f"{sum(t['gross'] for t in tr) / len(tr):+11.1f} {sum(t['gross'] - t['pnl'] for t in tr) / len(tr):11.1f} "
+        f"{sum(t['pnl'] for t in tr):>+10,.0f} {_dd(tr) / CAPITAL_USDC:9.0%} "
+        f"{sum(t['pnl'] for t in tr if t['e'] < n / 2):>+9,.0f} {sum(t['pnl'] for t in tr if t['e'] >= n / 2):>+9,.0f} "
+        f"{sum(1 for t in tr if t['reason'] == 'reversao'):>8d}/{sum(1 for t in tr if t['reason'] == 'stop'):d}/"
+        f"{sum(1 for t in tr if t['reason'] in ('tempo', 'fim')):<8d} {sum(t['bars'] for t in tr) / len(tr) / 4:6.1f}")
+    for ia, ib in PARES:
+        oa, ca = alin[ia]
+        ob, cb = alin[ib]
+        nome = f"{ia.split('/')[0]}/{ib.split('/')[0]}"
+        diag = m.pair_block_diagnostic(ca, cb, block=PARES_JANELA)
+        ts = [x["t"] for x in diag]
+        hls = [x["meia_vida"] for x in diag if x["meia_vida"] != float("inf")]
+        print(f"\nPAR {nome}: blocos de {PARES_JANELA} velas: cointegrado (t < -3,3) em "
+              f"{sum(1 for t in ts if t < -3.34) / max(len(ts), 1):.0%} | meia-vida mediana "
+              f"{(statistics.median(hls) * 0.25 if hls else float('nan')):.0f} h (com reversão em {len(hls)}/{len(diag)} blocos)")
+        print(cab)
+        for z_in in PARES_Z_IN:
+            tr, info = m.backtest_pair(oa, ca, ob, cb, window=PARES_JANELA, z_in=z_in, z_out=PARES_Z_OUT,
+                                       z_stop=PARES_Z_STOP, max_hold=PARES_MAX_HOLD, notional_a=PARES_NOCIONAL_A,
+                                       fee=FEE, slippage=SLIPPAGE)
+            if not tr:
+                print(f"  {z_in:5.1f}  sem trades")
+                continue
+            tudo[z_in] += tr
+            print(linha(z_in, tr))
+        print(f"  (beta médio {info['beta_medio']:.2f} | desvio do spread {info['sd_medio_pct']:.2f}% | "
+              f"custo de 4 execuções ≈ {100 * (4 * (FEE + SLIPPAGE)):.2f}% do nocional de cada perna)")
+    print("\nTODOS OS PARES JUNTOS (exposições sobrepostas: os pares partilham ativos)")
+    print(cab)
+    for z_in in PARES_Z_IN:
+        if tudo[z_in]:
+            print(linha(z_in, tudo[z_in]))
+    print("LEITURA: o resultado só merece atenção se for positivo nas duas metades, em z_in vizinhos, e em mais do que um par. "
+          "Compara o bruto com o custo por trade. Blocos pouco cointegrados significam que o spread tende a divergir.")
+
+
+def _dd(trades):
+    cum = peak = dd = 0.0
+    for t in sorted(trades, key=lambda t: t["x"]):
+        cum += t["pnl"]
+        peak = max(peak, cum)
+        dd = max(dd, peak - cum)
+    return dd
+
+
 # ------------------------------------------------------------- análise
 def main():
-    print(f"ESTRATÉGIA: {ESTRATEGIA}" + (f" (modo {MODO_BB})" if ESTRATEGIA == "bb_rsi" else ""))
+    entradas, scans = (ENTRADAS, SCANS) if ESTRATEGIA == "reteste" else (ENTRADAS_BB, SCANS_BB)
+    print(f"ESTRATÉGIA: {ESTRATEGIA}" + (f" (modo {MODO_BB})" if ESTRATEGIA in ("bb_rsi", "bb_mtf") else ""))
     if DEMO:
         print("⚠️  MODO DEMO: dados SINTÉTICOS. Os resultados não significam nada. "
               "Põe DEMO = False para usar a Hyperliquid.\n")
+    if ESTRATEGIA == "pares":
+        executar_pares()
+        return
     feats_all, trades_all, lens, ativos = {}, [], {}, {}
     for simbolo in ATIVOS:
         d, buracos = preparar(carregar_klines(simbolo))
         if buracos:
             print(f"{simbolo}: ATENÇÃO, {len(buracos)} buracos nos dados (1.º no índice {buracos[0]})")
         lens[simbolo] = len(d.closes)
-        if ESTRATEGIA == "bb_rsi":
+        if ESTRATEGIA == "harmonico":
+            s, sl, tp = m.analyze_candles_harmonic(d, cost_roundtrip_pct=COST_ROUNDTRIP, **PARAMS_BB)
+        elif ESTRATEGIA == "bb_mtf":
+            s, sl, tp = m.analyze_candles_bb_mtf(d, mode=MODO_BB, cost_roundtrip_pct=COST_ROUNDTRIP, **PARAMS_BB)
+        elif ESTRATEGIA == "bb_rsi":
             s, sl, tp = m.analyze_candles_bb_rsi(d, mode=MODO_BB, cost_roundtrip_pct=COST_ROUNDTRIP, **PARAMS_BB)
         else:
             s, sl, tp = m.analyze_candles_history(d, cost_roundtrip_pct=COST_ROUNDTRIP)
@@ -369,7 +518,7 @@ def main():
     meio = lambda k: ("1ª" if k[1] < lens[k[0]] / 2 else "2ª") + " metade"
     fmt = lambda v: (f"n={v['n']:4d} {v.get('acerto', 0):.0%} {v.get('exp_R', 0):+.2f}R "
                      f"{v.get('pnl_total', 0):+,.0f}$" if v["n"] else "n=   0")
-    for medida, limiares in SCANS.items():
+    for medida, limiares in scans.items():
         print(f"\n=== VARREDURA {medida}: ACIMA vs ABAIXO do limiar "
               f"(z = acerto face a 25%; eps = episódios de regime; exp/ep = R médio por episódio) ===")
         for row in m.threshold_scan(feats_all, trades_all, medida, limiares,
@@ -385,7 +534,9 @@ def main():
             print(f"    T={row['limiar']:>6}: acima {ac}  ##  abaixo {ab}")
 
     if COMPARAR_SAIDAS:
-        comparar_saidas(ativos)
+        comparar_saidas(ativos, entradas)
+    if ESTRATEGIA == "bb_mtf" and COMPARAR_CONFIRMACOES:
+        comparar_confirmacoes(ativos)
     if LISTAR_TRADES:
         listar_trades(ativos, *LISTAR_TRADES)
 

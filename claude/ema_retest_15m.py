@@ -787,3 +787,496 @@ def analyze_candles_bb_rsi(
         tps[i] = c + side * tp_r * risk
         funnel["signals"] += 1
     return signals, stops, tps
+
+
+# ---- estratégia 3: Bollinger MTF + Kalman (indicador "Flux Charts") + gatilho RSI
+def _kalman_basis(closes, q=0.2, r=2.0, p0=1.0):
+    """Replica o kalman_filter do indicador (ruído fixo em unidades de preço). O parâmetro
+    `length` do indicador não é usado. Em regime estacionário é uma EMA de ganho constante."""
+    out = [closes[0]] * len(closes)
+    est, err = closes[0], p0
+    for i in range(1, len(closes)):
+        gain = err / (err + r)
+        est = est + gain * (closes[i] - est)
+        err = (1 - gain) * err + q
+        out[i] = est
+    return out
+
+
+def _ema_none(values, period):
+    """EMA que ignora o início sem dados (como o ta.ema do Pine: começa na 1.ª vela com valor)."""
+    k = 2.0 / (period + 1)
+    out, prev = [None] * len(values), None
+    for i, v in enumerate(values):
+        if v is None:
+            continue
+        prev = v if prev is None else prev + k * (v - prev)
+        out[i] = prev
+    return out
+
+
+def analyze_candles_bb_mtf(
+        self,
+        mode: str = "ambos",          # "ambos" | "so_gatilho" (só RSI) | "so_zona" (só o sinal do indicador)
+        zone_def: str = "preco_rompe",  # "preco_rompe" (indicador) | "bandas_cruzam" (só o cruzamento das bandas)
+        htf_factor: int = 4,          # 4 x 15m = 1h (o indicador recomenda 15m -> 1h)
+        ltf_len: int = 20,
+        ltf_mult: float = 2.0,
+        htf_len: int = 20,            # 20 velas de 1h = 80 velas de 15 min
+        htf_mult: float = 2.25,
+        htf_smooth: int = 20,         # EMA das bandas HTF, em velas do gráfico
+        kalman_q: float = 0.2,
+        kalman_r: float = 2.0,
+        rising: str = "bandas",       # "bandas" (as duas bandas LTF) | "basis" (só a média de Kalman)
+        zone_window: int = 24,
+        rsi_period: int = 14,
+        rsi_ema: int = 9,
+        rsi_level: float = 50.0,
+        zone_delay: int = 0,          # só em mode="so_zona": entra N velas depois do sinal, SEM confirmação (controlo)
+        confirm: str = "rsi",         # como confirmar a reversão depois do sinal (ver docstring)
+        ema_confirm: int = 9,         # período da EMA curta, só em confirm="ema_curta"
+        rsi_hold: int = 1,
+        rsi_min_delay: int = 1,       # o RSI só valida >= N velas DEPOIS do sinal (0 = pode ser na própria vela)
+        rsi_extreme=None,             # ex.: 35 -> LONG exige que o RSI tenha estado <= 35 desde o sinal (SHORT: >= 65)
+        tf_factor: int = 4,
+        atr_period: int = 14,
+        stop_atr: float = 2.0,
+        tp_r: float = 3.0,
+        sl_mode: str = "atr",         # "atr": fecho -/+ stop_atr x ATR(1h) | "extremo": além do extremo desde o sinal
+        sl_buffer_atr: float = 0.25,  # folga além do extremo (em ATR de 1h), só em "extremo"
+        sl_min_atr: float = 1.0,      # distância mínima do SL em ATR de 1h, só em "extremo"
+        sl_cap_pct=None,              # ex.: 0.03 -> salta o trade se o SL ficar a mais de 3% do preço
+        tp_mode: str = "r",           # "r": tp_r x risco | "media_htf": alvo na média das bandas HTF
+        min_rr: float = 1.5,          # só em "media_htf": ganho/risco mínimo para aceitar o trade
+        cost_roundtrip_pct: float = 0.0012,
+        min_risk_over_cost: float = 3.0,
+        cooldown_bars: int = 8,
+        warmup: int = 872,
+):
+    """zone_def='preco_rompe': o sinal exige que o PREÇO feche fora da banda HTF (como no indicador).
+    zone_def='bandas_cruzam': basta a banda LTF inferior cruzar para baixo da HTF inferior (ou a superior
+      para cima da HTF superior): zona mais larga, mais sinais, extremo menos exigente. Aqui o filtro
+      'rising' não se aplica (no cruzamento as bandas LTF estão a descer/subir, não o contrário).
+    Sinal do indicador (conforme a descrição): COMPRA quando o preço rompe abaixo da banda inferior
+    HTF e as bandas LTF começam a subir; VENDA quando rompe acima da superior HTF e as LTF começam a
+    descer. O 'início' é a 1.ª vela em que as duas condições passam a ser verdadeiras.
+      LTF: média de Kalman (EMA rápida) +/- ltf_mult x desvio-padrão(ltf_len).
+      HTF: BB(htf_len, htf_mult) em velas agregadas de htf_factor, usando só a última vela HTF já
+           fechada, e suavizada por uma EMA(htf_smooth) sobre as velas do gráfico.
+    confirm (a confirmação, sempre nas velas SEGUINTES ao sinal):
+      'rsi'                : RSI cruza a sua EMA e fica do lado certo de rsi_level (o teu).
+      'rsi_vira'           : RSI sobe (desce) 2 velas seguidas, tendo estado em extremo (rsi_extreme, 35 por defeito).
+      'preco_max_anterior' : o fecho passa a máxima (mínima) da vela anterior. Sem atraso de indicador.
+      'fecho_dentro_banda' : o fecho volta para dentro da banda HTF (usar com zone_def='preco_rompe').
+      'ema_curta'          : o fecho cruza a EMA(ema_confirm) a favor.
+      'kalman_vira'        : a média de Kalman sobe (desce) 2 velas seguidas.
+    O funil devolve 'atraso_medio' = velas entre o sinal do indicador e a entrada.
+    CONTROLO: mode='so_zona' com zone_delay=N entra N velas depois do sinal sem confirmar nada. Serve para
+    ver se uma confirmação acrescenta informação além de simplesmente esperar.
+    Gatilho de entrada (o teu): o sinal do indicador abre uma janela; nas velas SEGUINTES (a partir de
+    rsi_min_delay, até zone_window) o RSI tem de cruzar a sua EMA e ficar do lado certo de rsi_level.
+    Entrada na abertura da vela seguinte à do gatilho. SL/TP como nas outras estratégias."""
+    closes = [float(x) for x in self.closes]
+    highs = [float(x) for x in self.highs]
+    lows = [float(x) for x in self.lows]
+    n = len(closes)
+    signals = [Signal.HOLD] * n
+    stops = [0.0] * n
+    tps = [0.0] * n
+    funnel = {k: 0 for k in ("sinal_long", "sinal_short", "gatilho_long", "gatilho_short", "setup", "cost_ok", "signals")}
+    self.last_funnel = funnel
+    if n <= warmup + 5:
+        return signals, stops, tps
+
+    kb = _kalman_basis(closes, kalman_q, kalman_r)
+    _, s_l = _rolling_mean_std(closes, ltf_len)
+    # bandas HTF: BB sobre os fechos das velas HTF completas
+    _, _, hc_all = _aggregate(highs, lows, closes, htf_factor)
+    m_h, s_h = _rolling_mean_std(hc_all, htf_len)
+    up_raw, lo_raw = [None] * n, [None] * n
+    for i in range(n):
+        done = (i + 1) // htf_factor
+        if done >= 1 and m_h[done - 1] is not None:
+            up_raw[i] = m_h[done - 1] + htf_mult * s_h[done - 1]
+            lo_raw[i] = m_h[done - 1] - htf_mult * s_h[done - 1]
+    up_h, lo_h = _ema_none(up_raw, htf_smooth), _ema_none(lo_raw, htf_smooth)
+
+    rsi = _rsi_wilder(closes, rsi_period)
+    rsi_e = _ema(rsi, rsi_ema)
+    ema_c = _ema(closes, ema_confirm)
+    ext = rsi_extreme if rsi_extreme is not None else (35 if confirm == "rsi_vira" else None)
+    delays = [0, 0]                           # soma e nº de atrasos (velas entre sinal e entrada)
+    hh, hl, hc = _aggregate(highs, lows, closes, tf_factor)
+    atr_1h = _atr_wilder(hh, hl, hc, atr_period)
+
+    last_zl = last_zs = -10 ** 9
+    last_signal = -10 ** 9
+    prev_l = prev_s = False
+    min_rsi_l, max_rsi_s = 100.0, 0.0        # extremos do RSI desde o último sinal do indicador
+    for i in range(1, n):
+        cond_l = cond_s = False
+        if s_l[i] is not None and lo_h[i] is not None and s_l[i - 1] is not None:
+            dev, dev_p = ltf_mult * s_l[i], ltf_mult * s_l[i - 1]
+            if rising == "bandas":
+                up_ok = (kb[i] - dev) > (kb[i - 1] - dev_p) and (kb[i] + dev) > (kb[i - 1] + dev_p)
+                dn_ok = (kb[i] - dev) < (kb[i - 1] - dev_p) and (kb[i] + dev) < (kb[i - 1] + dev_p)
+            else:
+                up_ok, dn_ok = kb[i] > kb[i - 1], kb[i] < kb[i - 1]
+            if zone_def == "preco_rompe":
+                cond_l = closes[i] < lo_h[i] and up_ok
+                cond_s = closes[i] > up_h[i] and dn_ok
+            elif zone_def == "bandas_cruzam":
+                cond_l = (kb[i] - dev) < lo_h[i]
+                cond_s = (kb[i] + dev) > up_h[i]
+            else:
+                raise ValueError("zone_def deve ser 'preco_rompe' ou 'bandas_cruzam'")
+        ev_l, ev_s = cond_l and not prev_l, cond_s and not prev_s
+        prev_l, prev_s = cond_l, cond_s
+        if ev_l:
+            last_zl, min_rsi_l = i, rsi[i]
+        elif i - last_zl < zone_window:
+            min_rsi_l = min(min_rsi_l, rsi[i])
+        if ev_s:
+            last_zs, max_rsi_s = i, rsi[i]
+        elif i - last_zs < zone_window:
+            max_rsi_s = max(max_rsi_s, rsi[i])
+        if i < warmup:
+            continue
+        funnel["sinal_long"] += ev_l
+        funnel["sinal_short"] += ev_s
+        recent_l = rsi_min_delay <= (i - last_zl) < zone_window and (ext is None or min_rsi_l <= ext)
+        recent_s = rsi_min_delay <= (i - last_zs) < zone_window and (ext is None or max_rsi_s >= 100 - ext)
+        if confirm == "rsi":
+            up = rsi[i - 1] <= rsi_e[i - 1] and rsi[i] > rsi_e[i] and all(rsi[i - k] > rsi_level for k in range(rsi_hold))
+            dn = rsi[i - 1] >= rsi_e[i - 1] and rsi[i] < rsi_e[i] and all(rsi[i - k] < rsi_level for k in range(rsi_hold))
+        elif confirm == "rsi_vira":
+            up, dn = rsi[i] > rsi[i - 1] > rsi[i - 2], rsi[i] < rsi[i - 1] < rsi[i - 2]
+        elif confirm == "preco_max_anterior":
+            up, dn = closes[i] > highs[i - 1], closes[i] < lows[i - 1]
+        elif confirm == "fecho_dentro_banda":
+            up = lo_h[i] is not None and closes[i] > lo_h[i]
+            dn = up_h[i] is not None and closes[i] < up_h[i]
+        elif confirm == "ema_curta":
+            up = closes[i - 1] <= ema_c[i - 1] and closes[i] > ema_c[i]
+            dn = closes[i - 1] >= ema_c[i - 1] and closes[i] < ema_c[i]
+        elif confirm == "kalman_vira":
+            up, dn = kb[i] > kb[i - 1] > kb[i - 2], kb[i] < kb[i - 1] < kb[i - 2]
+        else:
+            raise ValueError("confirm inválido")
+        funnel["gatilho_long"] += up
+        funnel["gatilho_short"] += dn
+        if mode == "ambos":
+            side = 1 if (recent_l and up) else (-1 if (recent_s and dn) else 0)
+        elif mode == "so_gatilho":
+            side = 1 if up else (-1 if dn else 0)
+        elif mode == "so_zona":
+            side = 1 if (i - last_zl == zone_delay) else (-1 if (i - last_zs == zone_delay) else 0)
+        else:
+            raise ValueError("mode deve ser 'ambos', 'so_gatilho' ou 'so_zona'")
+        if side == 0:
+            continue
+        funnel["setup"] += 1
+        z_idx = last_zl if side == 1 else last_zs          # vela do sinal do indicador
+        if mode == "ambos":                                 # o sinal é CONSUMIDO na 1.ª confirmação
+            if side == 1:
+                last_zl = -10 ** 9
+            else:
+                last_zs = -10 ** 9
+        done = (i + 1) // tf_factor
+        a = atr_1h[done - 1] if done >= 1 else None
+        if a is None or a <= 0:
+            continue
+        c = closes[i]
+        if sl_mode == "extremo":
+            start = max(z_idx, i - zone_window)
+            if side == 1:
+                sl_px = min(min(lows[start:i + 1]) - sl_buffer_atr * a, c - sl_min_atr * a)
+            else:
+                sl_px = max(max(highs[start:i + 1]) + sl_buffer_atr * a, c + sl_min_atr * a)
+        else:
+            sl_px = c - side * stop_atr * a
+        risk = abs(c - sl_px)
+        if (risk / c) < min_risk_over_cost * cost_roundtrip_pct:
+            continue
+        if sl_cap_pct is not None and risk / c > sl_cap_pct:
+            continue                                   # stop demasiado longe: salta o trade
+        if tp_mode == "media_htf":
+            mid = (up_h[i] + lo_h[i]) / 2.0
+            reward = side * (mid - c)
+            if reward <= 0 or reward < min_rr * risk:
+                continue
+            tp_px = mid
+        else:
+            tp_px = c + side * tp_r * risk
+        funnel["cost_ok"] += 1
+        if i - last_signal < cooldown_bars:
+            continue
+        last_signal = i
+        signals[i] = Signal.BUY if side == 1 else Signal.SELL
+        stops[i] = sl_px
+        tps[i] = tp_px
+        funnel["signals"] += 1
+        if mode == "ambos":
+            delays[0] += i - z_idx
+            delays[1] += 1
+    funnel["atraso_medio"] = round(delays[0] / delays[1], 1) if delays[1] else None
+    return signals, stops, tps
+
+
+def liquidation_distance(leverage, max_leverage, side=1):
+    """Distância (fração do preço de entrada) até à liquidação, margem ISOLADA na Hyperliquid:
+    margem de manutenção = metade da margem inicial à alavancagem máxima do ativo (mmr = 1/(2*max_lev)).
+    liq = P - side * P*(1/L - mmr) / (1 - mmr*side). Ignora taxas e funding acumulado. Confirma o preço
+    de liquidação que a própria exchange mostra."""
+    mmr = 1.0 / (2.0 * max_leverage)
+    return (1.0 / leverage - mmr) / (1.0 - mmr * side)
+
+
+# ---------------- estratégia 4: padrões harmónicos com zigzag de velas (porte do Pine "ZigZag PA")
+def _aggregate_ohlc(opens, highs, lows, closes, n):
+    m = len(closes) // n
+    return ([opens[k * n] for k in range(m)],
+            [max(highs[k * n:(k + 1) * n]) for k in range(m)],
+            [min(lows[k * n:(k + 1) * n]) for k in range(m)],
+            [closes[(k + 1) * n - 1] for k in range(m)])
+
+
+def _zigzag_pivots(o, h, l, c):
+    """Replica o zigzag() do Pine: há pivô quando a cor da vela inverte. {índice da vela HTF: valor}."""
+    piv, dir_prev = {}, 0
+    for j in range(1, len(c)):
+        up, dn = c[j] >= o[j], c[j] <= o[j]
+        up1, dn1 = c[j - 1] >= o[j - 1], c[j - 1] <= o[j - 1]
+        if up1 and dn:
+            direction = -1
+        elif dn1 and up:
+            direction = 1
+        else:
+            direction = dir_prev
+        if up1 and dn and dir_prev != -1:
+            piv[j] = max(h[j], h[j - 1])
+        elif dn1 and up and dir_prev != 1:
+            piv[j] = min(l[j], l[j - 1])
+        dir_prev = direction
+    return piv
+
+
+# (nome, xab, abc, bcd, xad): intervalos (min, max); None = sem restrição. Copiados do script Pine.
+_PADROES = [
+    ("ABCD", None, (0.382, 0.886), (1.13, 2.618), None),
+    ("Bat", (0.382, 0.5), (0.382, 0.886), (1.618, 2.618), (0.0, 0.618)),
+    ("AntiBat", (0.5, 0.886), (1.0, 2.618), (1.618, 2.618), (0.886, 1.0)),
+    ("AltBat", (0.0, 0.382), (0.382, 0.886), (2.0, 3.618), (0.0, 1.13)),
+    ("Butterfly", (0.0, 0.786), (0.382, 0.886), (1.618, 2.618), (1.27, 1.618)),
+    ("AntiButterfly", (0.236, 0.886), (1.13, 2.618), (1.0, 1.382), (0.5, 0.886)),
+    ("Gartley", (0.5, 0.618), (0.382, 0.886), (1.13, 2.618), (0.75, 0.875)),
+    ("AntiGartley", (0.5, 0.886), (1.0, 2.618), (1.5, 5.0), (1.0, 5.0)),
+    ("Crab", (0.5, 0.875), (0.382, 0.886), (2.0, 5.0), (1.382, 5.0)),
+    ("AntiCrab", (0.25, 0.5), (1.13, 2.618), (1.618, 2.618), (0.5, 0.75)),
+    ("Shark", (0.5, 0.875), (1.13, 1.618), (1.27, 2.24), (0.886, 1.13)),
+    ("AntiShark", (0.382, 0.875), (0.5, 1.0), (1.25, 2.618), (0.5, 1.25)),
+    ("5-O", (1.13, 1.618), (1.618, 2.24), (0.5, 0.625), (0.0, 0.236)),
+    ("Wolf", (1.27, 1.618), (0.0, 5.0), (1.27, 1.618), (0.0, 5.0)),
+    ("HnS", (2.0, 10.0), (0.9, 1.1), (0.236, 0.88), (0.9, 1.1)),
+    ("ConTria", (0.382, 0.618), (0.382, 0.618), (0.382, 0.618), (0.236, 0.764)),
+    ("ExpTria", (1.236, 1.618), (1.0, 1.618), (1.236, 2.0), (2.0, 2.236)),
+]
+
+
+def _padroes_que_encaixam(x, a, b, c, d):
+    if abs(x - a) == 0 or abs(a - b) == 0 or abs(b - c) == 0:
+        return []
+    r = {"xab": abs(b - a) / abs(x - a), "xad": abs(a - d) / abs(x - a),
+         "abc": abs(b - c) / abs(a - b), "bcd": abs(c - d) / abs(b - c)}
+    out = []
+    for nome, xab, abc, bcd, xad in _PADROES:
+        ok = True
+        for chave, rng in (("xab", xab), ("abc", abc), ("bcd", bcd), ("xad", xad)):
+            if rng is not None and not (rng[0] <= r[chave] <= rng[1]):
+                ok = False
+                break
+        if ok:
+            out.append(nome)
+    return out
+
+
+def analyze_candles_harmonic(
+        self,
+        leak: bool = False,           # True reproduz o look-ahead do Pine v2: o pivô da hora é usado na 1.ª vela dessa hora
+        htf_factor: int = 4,          # 4 x 15m = 1h (o script usa tf='60')
+        entry_rate: float = 0.236,    # janela de entrada: fecho dentro de 23,6% da perna CD, a partir de D
+        tp_rate: float = 0.618,
+        sl_rate: float = -0.236,
+        one_per_pivot: bool = True,   # 1 entrada por conjunto de pivôs (o Pine voltava a entrar enquanto o padrão durasse)
+        cost_roundtrip_pct: float = 0.0012,
+        min_risk_over_cost: float = 3.0,
+        cooldown_bars: int = 1,
+        warmup: int = 872,
+):
+    """Porte do script Pine 'ZigZag PA Strategy V4.1'. Pivôs = inversões de cor das velas HTF; padrões
+    harmónicos nos últimos 5 pivôs (X,A,B,C,D). Compra se D < C, vende se D > C, e o fecho está dentro da
+    janela de entrada. SL e TP ficam FIXOS na entrada (no Pine movem-se a cada pivô novo).
+    leak=False usa só velas HTF já fechadas (sem futuro); leak=True usa a vela HTF da própria hora."""
+    opens = [float(x) for x in self.opens]
+    highs = [float(x) for x in self.highs]
+    lows = [float(x) for x in self.lows]
+    closes = [float(x) for x in self.closes]
+    n = len(closes)
+    signals = [Signal.HOLD] * n
+    stops = [0.0] * n
+    tps = [0.0] * n
+    funnel = {"pivos": 0, "conjuntos_com_padrao": 0, "janela_ok": 0, "cost_ok": 0, "signals": 0}
+    self.last_funnel = funnel
+    if n <= warmup + 5:
+        return signals, stops, tps
+
+    ho, hh, hl, hc = _aggregate_ohlc(opens, highs, lows, closes, htf_factor)
+    piv = _zigzag_pivots(ho, hh, hl, hc)
+    pv = sorted(piv.items())
+    pv_blocks = [j for j, _ in pv]
+    pv_vals = [v for _, v in pv]
+    funnel["pivos"] = len(pv)
+    matched = [None] * len(pv)                      # padrões que encaixam quando o pivô p é o último (D)
+    for p in range(4, len(pv)):
+        matched[p] = _padroes_que_encaixam(*pv_vals[p - 4:p + 1])
+    funnel["conjuntos_com_padrao"] = sum(1 for m_ in matched if m_)
+
+    ptr, last_kp, last_signal = 0, -1, -10 ** 9
+    for i in range(warmup, n):
+        done = (i // htf_factor + 1) if leak else ((i + 1) // htf_factor)
+        while ptr < len(pv_blocks) and pv_blocks[ptr] <= done - 1:
+            ptr += 1
+        kp = ptr
+        if kp < 5 or not matched[kp - 1]:
+            continue
+        if one_per_pivot and last_kp == kp:
+            continue
+        x, a, b, c, d = pv_vals[kp - 5:kp]
+        if d == c:
+            continue
+        sgn = 1 if d < c else -1                    # +1: padrão de compra
+        rng = abs(d - c)
+        level = lambda r_: d + sgn * rng * r_
+        if not (sgn * closes[i] <= sgn * level(entry_rate)):
+            continue
+        funnel["janela_ok"] += 1
+        sl_px, tp_px = level(sl_rate), level(tp_rate)
+        if not ((sl_px < closes[i] < tp_px) if sgn == 1 else (tp_px < closes[i] < sl_px)):
+            continue
+        if abs(closes[i] - sl_px) / closes[i] < min_risk_over_cost * cost_roundtrip_pct:
+            continue
+        funnel["cost_ok"] += 1
+        if i - last_signal < cooldown_bars:
+            continue
+        last_signal, last_kp = i, kp
+        signals[i] = Signal.BUY if sgn == 1 else Signal.SELL
+        stops[i], tps[i] = sl_px, tp_px
+        funnel["signals"] += 1
+    return signals, stops, tps
+
+
+# ------------------------------- estratégia 5: pares (arbitragem estatística entre 2 ativos)
+def _rolling_ols(x, y, w):
+    """Regressão y = a + b x numa janela móvel de w velas (só dados passados, incluindo a vela atual).
+    Devolve listas beta, alfa e desvio-padrão dos resíduos (None até haver w velas)."""
+    import math
+    n = len(x)
+    x0, y0 = x[0], y[0]                       # translação para estabilidade numérica (não altera beta nem resíduos)
+    xs, ys = [v - x0 for v in x], [v - y0 for v in y]
+    beta, alpha, sd = [None] * n, [None] * n, [None] * n
+    sx = sy = sxx = sxy = syy = 0.0
+    for i in range(n):
+        sx += xs[i]; sy += ys[i]; sxx += xs[i] * xs[i]; sxy += xs[i] * ys[i]; syy += ys[i] * ys[i]
+        if i >= w:
+            j = i - w
+            sx -= xs[j]; sy -= ys[j]; sxx -= xs[j] * xs[j]; sxy -= xs[j] * ys[j]; syy -= ys[j] * ys[j]
+        if i >= w - 1:
+            den = w * sxx - sx * sx
+            if den <= 1e-14:
+                continue
+            b = (w * sxy - sx * sy) / den
+            a = (sy - b * sx) / w
+            sse = max(syy - a * sy - b * sxy, 1e-18)
+            beta[i], alpha[i], sd[i] = b, a + y0 - b * x0, math.sqrt(sse / (w - 2))
+    return beta, alpha, sd
+
+
+def backtest_pair(oa, ca, ob, cb, window=2880, z_in=2.0, z_out=0.0, z_stop=3.5, max_hold=288,
+                  notional_a=3000.0, fee=0.00045, slippage=0.0002, beta_min=0.3, beta_max=3.0):
+    """Pairs trading sobre log(A) - beta*log(B). A decisão usa o fecho da vela t e a execução é na
+    ABERTURA de t+1 (as duas pernas, com comissão e slippage adversos). LONG spread = compra A, vende B.
+    Saídas: reversão (z cruza z_out), stop (|z| >= z_stop contra), tempo (max_hold velas) ou fim dos dados.
+    Perna B = beta x perna A (em nocional), com o beta fixo desde a entrada. Funding não modelado."""
+    import math
+    n = len(ca)
+    la, lb = [math.log(v) for v in ca], [math.log(v) for v in cb]
+    beta, alpha, sd = _rolling_ols(lb, la, window)
+    z = [None] * n
+    for t in range(n):
+        if beta[t] is not None:
+            z[t] = (la[t] - alpha[t] - beta[t] * lb[t]) / sd[t]
+    trades, pos = [], None
+    for t in range(window, n - 1):
+        if z[t] is None:
+            continue
+        if pos is None:
+            side = -1 if z[t] >= z_in else (1 if z[t] <= -z_in else 0)    # z alto: A caro face a B -> short spread
+            if side and beta_min <= beta[t] <= beta_max:
+                pos = {"e": t + 1, "side": side, "beta": beta[t]}
+            continue
+        reason = None
+        if (pos["side"] == 1 and z[t] >= -z_out) or (pos["side"] == -1 and z[t] <= z_out):
+            reason = "reversao"
+        elif (pos["side"] == 1 and z[t] <= -z_stop) or (pos["side"] == -1 and z[t] >= z_stop):
+            reason = "stop"
+        elif t - pos["e"] >= max_hold:
+            reason = "tempo"
+        if reason:
+            trades.append(_close_pair(pos, t + 1, reason, oa, ob, notional_a, fee, slippage))
+            pos = None
+    if pos is not None and pos["e"] < n:
+        trades.append(_close_pair(pos, n - 1, "fim", oa, ob, notional_a, fee, slippage))
+    info = {"beta_medio": (sum(b for b in beta if b is not None) / max(1, sum(1 for b in beta if b is not None))),
+            "sd_medio_pct": 100 * (sum(s for s in sd if s is not None) / max(1, sum(1 for s in sd if s is not None)))}
+    return trades, info
+
+
+def _close_pair(pos, x, reason, oa, ob, na, fee, slip):
+    e, s, nb = pos["e"], pos["side"], pos["beta"] * na
+    # preços de entrada/saída (adversos): quem compra paga mais, quem vende recebe menos
+    a_in = oa[e] * (1 + slip * s); a_out = oa[x] * (1 - slip * s)
+    b_in = ob[e] * (1 - slip * s); b_out = ob[x] * (1 + slip * s)
+    pnl_a = s * na * (a_out / a_in - 1.0)
+    pnl_b = -s * nb * (b_out / b_in - 1.0)
+    fees = fee * (na + na * a_out / a_in + nb + nb * b_out / b_in)
+    gross = s * na * (oa[x] / oa[e] - 1.0) - s * nb * (ob[x] / ob[e] - 1.0)
+    return {"e": e, "x": x, "side": s, "pnl": pnl_a + pnl_b - fees, "gross": gross,
+            "bars": x - e, "reason": reason, "beta": pos["beta"]}
+
+
+def pair_block_diagnostic(ca, cb, block=2880):
+    """Por blocos de `block` velas: regressão fixa, resíduo e teste de raiz unitária simples (Engle-Granger,
+    sem desfasamentos). Devolve, por bloco, a estatística t (mais negativa = mais cointegrado; ~-3,3 é o
+    limiar de 5%) e a meia-vida de reversão em velas."""
+    import math
+    out = []
+    for k in range(len(ca) // block):
+        y = [math.log(v) for v in ca[k * block:(k + 1) * block]]
+        x = [math.log(v) for v in cb[k * block:(k + 1) * block]]
+        n = len(x)
+        mx, my = sum(x) / n, sum(y) / n
+        sxx = sum((v - mx) ** 2 for v in x)
+        if sxx <= 0:
+            continue
+        b = sum((x[i] - mx) * (y[i] - my) for i in range(n)) / sxx
+        e = [y[i] - my - b * (x[i] - mx) for i in range(n)]
+        num = sum(e[i - 1] * (e[i] - e[i - 1]) for i in range(1, n))
+        den = sum(e[i - 1] ** 2 for i in range(1, n))
+        if den <= 0:
+            continue
+        g = num / den
+        u2 = sum(((e[i] - e[i - 1]) - g * e[i - 1]) ** 2 for i in range(1, n))
+        se = math.sqrt(u2 / (n - 2) / den)
+        hl = (-math.log(2) / math.log(1 + g)) if -1 < g < 0 else float("inf")
+        out.append({"t": g / se if se > 0 else 0.0, "meia_vida": hl, "beta": b})
+    return out
