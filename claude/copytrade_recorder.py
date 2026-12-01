@@ -11,6 +11,7 @@ Correr:  python copytrade_recorder.py     (deixa a correr dias/semanas; o backte
 """
 import asyncio
 import json
+import logging
 import os
 import time
 
@@ -111,7 +112,7 @@ class CopyTradeRecorder:
                 if sel:
                     _append("mids.jsonl", {"ts": int(time.time() * 1000), "mids": sel})
             except Exception as e:
-                print(f"mids: {e}")
+                logging.info(f"[COPY_TRADE_RECORDER] mids: {e}")
             await asyncio.sleep(MIDS_INTERVAL)
 
     async def snapshot_loop(self):
@@ -126,7 +127,7 @@ class CopyTradeRecorder:
             try:
                 await self.registar_leaderboard()
             except Exception as e:
-                print(f"leaderboard: {e}")
+                logging.error(f"[COPY_TRADE_RECORDER] leaderboard: {e}")
 
     async def watch_wallet(self, wallet):
         import ccxt.pro as ccxtpro
@@ -150,10 +151,10 @@ class CopyTradeRecorder:
                         mid = self.last_mids.get(coin)
                         ev.update({"ts": ts, "wallet": wallet, "coin": coin, "mid": float(mid) if mid else None})
                         _append("eventos.jsonl", ev)
-                        print(f"[{wallet[:6]}] {ev['tipo']} {ev['side']} {coin} {ev['size_prev']} -> {ev['size']}")
+                        logging.info(f"[COPY_TRADE_RECORDER] [{wallet[:6]}] {ev['tipo']} {ev['side']} {coin} {ev['size_prev']} -> {ev['size']}")
                     prev = curr
                 except Exception as e:
-                    print(f"[{wallet[:6]}] {e}")
+                    logging.error(f"[COPY_TRADE_RECORDER] [{wallet[:6]}] {e}")
                     await asyncio.sleep(5)
         finally:
             await client.close()
@@ -162,9 +163,9 @@ class CopyTradeRecorder:
         escolhidas = await self.registar_leaderboard()
         self.wallets = WALLETS_FIXAS or escolhidas
         if not self.wallets:
-            print("Nenhuma carteira cumpre os critérios.")
+            logging.info("[COPY_TRADE_RECORDER] Nenhuma carteira cumpre os critérios.")
             return
-        print("A gravar:", self.wallets)
+        logging.info(f"[COPY_TRADE_RECORDER] A gravar: {self.wallets}", )
         await asyncio.gather(self.poll_mids(), self.snapshot_loop(), self.leaderboard_loop(),
                              *[self.watch_wallet(w) for w in self.wallets])
 
@@ -173,4 +174,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(CopyTradeRecorder().run())
     except KeyboardInterrupt:
-        print("\nGravação interrompida.")
+        logging.info("\n [COPY_TRADE_RECORDER] Gravação interrompida.")

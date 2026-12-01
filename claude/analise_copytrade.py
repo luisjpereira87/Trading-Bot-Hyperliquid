@@ -8,6 +8,7 @@ Mede: acerto, PnL bruto e líquido, sensibilidade ao atraso, resultado por carte
 """
 import bisect
 import json
+import logging
 import os
 import sys
 from collections import defaultdict
@@ -117,38 +118,38 @@ def _dd(eps):
 def executar(dados_dir=DATA_DIR):
     eventos, mids = carregar(dados_dir)
     if not eventos:
-        print("Sem eventos gravados. Corre o copytrade_recorder.py durante dias/semanas primeiro.")
+        logging.info("Sem eventos gravados. Corre o copytrade_recorder.py durante dias/semanas primeiro.")
         return
     carteiras = sorted({e["wallet"] for e in eventos})
-    print(f"{len(eventos)} eventos de {len(carteiras)} carteiras, de {min(e['ts'] for e in eventos)} a {max(e['ts'] for e in eventos)} (ms)")
-    print(f"Copia: nocional {NOCIONAL:.0f} por posição, comissão {FEE:.3%} e slippage {SLIPPAGE:.2%} por execução; aumentos "
+    logging.info(f"{len(eventos)} eventos de {len(carteiras)} carteiras, de {min(e['ts'] for e in eventos)} a {max(e['ts'] for e in eventos)} (ms)")
+    logging.info(f"Copia: nocional {NOCIONAL:.0f} por posição, comissão {FEE:.3%} e slippage {SLIPPAGE:.2%} por execução; aumentos "
           f"{'copiados' if COPIAR_AUMENTOS else 'ignorados'}.\n")
-    print("SENSIBILIDADE AO ATRASO (todas as carteiras)")
-    print(f"{'atraso':>7} {'episódios':>9} {'sem preço':>9} {'acerto':>6} {'bruto':>9} {'custos':>8} {'líquido':>9} {'/episódio':>9} {'DD':>7}")
+    logging.info("SENSIBILIDADE AO ATRASO (todas as carteiras)")
+    logging.info(f"{'atraso':>7} {'episódios':>9} {'sem preço':>9} {'acerto':>6} {'bruto':>9} {'custos':>8} {'líquido':>9} {'/episódio':>9} {'DD':>7}")
     resultados = {}
     for d in ATRASOS_S:
         eps, sp = simular(eventos, mids, d)
         resultados[d] = eps
         if not eps:
-            print(f"{d:6d}s  sem episódios fechados")
+            logging.info(f"{d:6d}s  sem episódios fechados")
             continue
         bruto, liq = sum(e["bruto"] for e in eps), sum(e["pnl"] for e in eps)
-        print(f"{d:6d}s {len(eps):9d} {sp:9d} {sum(1 for e in eps if e['pnl'] > 0) / len(eps):6.0%} {bruto:>+9,.0f} "
+        logging.info(f"{d:6d}s {len(eps):9d} {sp:9d} {sum(1 for e in eps if e['pnl'] > 0) / len(eps):6.0%} {bruto:>+9,.0f} "
               f"{bruto - liq:8,.0f} {liq:>+9,.0f} {liq / len(eps):>+9.1f} {_dd(eps):7,.0f}")
     base = ATRASOS_S[min(2, len(ATRASOS_S) - 1)]
     eps = resultados.get(base) or []
     if eps:
-        print(f"\nPOR CARTEIRA (atraso {base}s)")
+        logging.info(f"\nPOR CARTEIRA (atraso {base}s)")
         for w in carteiras:
             ew = [e for e in eps if e["wallet"] == w]
             if ew:
-                print(f"  {w[:8]}…  episódios {len(ew):4d}  acerto {sum(1 for e in ew if e['pnl'] > 0) / len(ew):4.0%}  "
+                logging.info(f"  {w[:8]}…  episódios {len(ew):4d}  acerto {sum(1 for e in ew if e['pnl'] > 0) / len(ew):4.0%}  "
                       f"PnL {sum(e['pnl'] for e in ew):>+9,.0f}")
         meio = (min(e["t0"] for e in eps) + max(e["t1"] for e in eps)) / 2
         h1 = sum(e["pnl"] for e in eps if e["t0"] < meio)
         h2 = sum(e["pnl"] for e in eps if e["t0"] >= meio)
-        print(f"\nDUAS METADES (por tempo, atraso {base}s): 1ª {h1:>+,.0f} | 2ª {h2:>+,.0f}")
-    print("\nLEITURA: se o PnL desaparece com atrasos de 5 a 30 s, a vantagem da carteira não é copiável. "
+        logging.info(f"\nDUAS METADES (por tempo, atraso {base}s): 1ª {h1:>+,.0f} | 2ª {h2:>+,.0f}")
+    logging.info("\nLEITURA: se o PnL desaparece com atrasos de 5 a 30 s, a vantagem da carteira não é copiável. "
           "As carteiras foram escolhidas pelo desempenho recente: só conta o que vem DEPOIS da escolha.")
 
 
