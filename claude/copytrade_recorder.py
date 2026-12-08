@@ -6,6 +6,7 @@ Serve para construir o histórico que o bot não tem, para testarmos o copy trad
   dados_copytrade/mids.jsonl         preços mid das moedas seguidas, a cada MIDS_INTERVAL segundos
   dados_copytrade/snapshots.jsonl    posições completas de cada carteira, a cada SNAPSHOT_INTERVAL segundos
   dados_copytrade/leaderboard.jsonl  linhas do leaderboard (para testar a seleção por janelas mais tarde)
+  dados_copytrade/ordens.jsonl       ordens-gatilho (SL/TP) abertas de cada carteira: no evento, 30 s depois e a cada snapshot
 
 Correr:  python copytrade_recorder.py     (deixa a correr dias/semanas; o backtest vem depois)
 """
@@ -15,13 +16,12 @@ import logging
 import os
 import time
 
-#DATA_DIR = "dados_copytrade"
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DATA_DIR = os.getenv("COPYTRADE_PATH", os.path.join(BASE_DIR, "dados_copytrade"))
 INFO_URL = "https://api.hyperliquid.xyz/info"
 LEADERBOARD_URL = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard"
 WALLETS_FIXAS = []              # se preencheres, ignora a seleção pelo leaderboard
-N_CARTEIRAS, JANELA, MIN_ROI, MAX_ROI, MIN_SALDO = 10, "month", 2.0, 10.0, 10_000
+N_CARTEIRAS, JANELA, MIN_ROI, MAX_ROI, MIN_SALDO = 3, "month", 2.0, 10.0, 10_000
 MIDS_INTERVAL = 10              # segundos
 SNAPSHOT_INTERVAL = 900         # segundos
 LEADERBOARD_INTERVAL = 86_400   # segundos
@@ -83,15 +83,56 @@ def escolher_carteiras(rows, n=N_CARTEIRAS, janela=JANELA):
     return sorted(ok, key=lambda w: w["pnl"], reverse=True)[:n], parsed
 
 
+def filtrar_triggers(ordens):
+    """Das ordens abertas (frontendOpenOrders), só as de gatilho que reduzem posição (stop loss / take profit)."""
+    campos = ("coin", "side", "orderType", "triggerPx", "sz", "reduceOnly", "isPositionTpsl", "oid", "timestamp")
+    return [{k: o.get(k) for k in campos} for o in (ordens or []) if o.get("isTrigger") and o.get("reduceOnly", True)]
+
+
 class CopyTradeRecorder:
-    def __init__(self):
+    def __init__(self, callback=None):
+        """callback: corrotina chamada com cada evento gravado (ex.: o seguidor que cria ordens)."""
         self.wallets, self.last_mids, self.tracked, self.estado = [], {}, set(), {}
+        self.callback = callback
+
+    async def _chamar(self, ev):
+        try:
+            await self.callback(ev)
+        except Exception as e:
+            logging.error(f"callback: {e}")
+
+    async def processar_estado(self, wallet, prev, curr, ts):
+        """Compara dois estados de posições, grava os eventos e avisa o callback. Devolve os eventos."""
+        eventos = diff_positions(prev, curr)
+        for ev in eventos:
+            coin = ev["symbol"].split("/")[0]
+            self.tracked.add(coin)
+            mid = self.last_mids.get(coin)
+            ev.update({"ts": ts, "wallet": wallet, "coin": coin, "mid": float(mid) if mid else None})
+            _append("eventos.jsonl", ev)
+            logging.info(f"[{wallet[:6]}] {ev['tipo']} {ev['side']} {coin} {ev['size_prev']} -> {ev['size']}")
+            for espera in (0, 30):
+                asyncio.create_task(self.registar_ordens(wallet, f"evento:{ev['tipo']}:{coin}", espera))
+            if self.callback:
+                asyncio.create_task(self._chamar(ev))
+        return eventos
 
     async def _post(self, payload):
         import requests
         r = await asyncio.to_thread(requests.post, INFO_URL, json=payload, timeout=10)
         r.raise_for_status()
         return r.json()
+
+    async def registar_ordens(self, wallet, motivo, espera_s=0):
+        """Fotografia das ordens SL/TP da carteira (os stops costumam aparecer segundos DEPOIS da abertura)."""
+        try:
+            if espera_s:
+                await asyncio.sleep(espera_s)
+            ordens = await self._post({"type": "frontendOpenOrders", "user": wallet})
+            _append("ordens.jsonl", {"ts": int(time.time() * 1000), "wallet": wallet, "motivo": motivo,
+                                     "ordens": filtrar_triggers(ordens)})
+        except Exception as e:
+            logging.error(f"ordens [{wallet[:6]}]: {e}")
 
     async def registar_leaderboard(self):
         import requests
@@ -112,7 +153,7 @@ class CopyTradeRecorder:
                 if sel:
                     _append("mids.jsonl", {"ts": int(time.time() * 1000), "mids": sel})
             except Exception as e:
-                logging.info(f"[COPY_TRADE_RECORDER] mids: {e}")
+                logging.error(f"mids: {e}")
             await asyncio.sleep(MIDS_INTERVAL)
 
     async def snapshot_loop(self):
@@ -120,6 +161,7 @@ class CopyTradeRecorder:
             await asyncio.sleep(SNAPSHOT_INTERVAL)
             for w, est in list(self.estado.items()):
                 _append("snapshots.jsonl", {"ts": int(time.time() * 1000), "wallet": w, "posicoes": est})
+                asyncio.create_task(self.registar_ordens(w, "snapshot"))
 
     async def leaderboard_loop(self):
         while True:
@@ -127,7 +169,7 @@ class CopyTradeRecorder:
             try:
                 await self.registar_leaderboard()
             except Exception as e:
-                logging.error(f"[COPY_TRADE_RECORDER] leaderboard: {e}")
+                logging.error(f"leaderboard: {e}")
 
     async def watch_wallet(self, wallet):
         import ccxt.pro as ccxtpro
@@ -145,16 +187,10 @@ class CopyTradeRecorder:
                             self.tracked.add(sym.split("/")[0])
                         _append("snapshots.jsonl", {"ts": ts, "wallet": wallet, "posicoes": curr})
                         continue
-                    for ev in diff_positions(prev, curr):
-                        coin = ev["symbol"].split("/")[0]
-                        self.tracked.add(coin)
-                        mid = self.last_mids.get(coin)
-                        ev.update({"ts": ts, "wallet": wallet, "coin": coin, "mid": float(mid) if mid else None})
-                        _append("eventos.jsonl", ev)
-                        logging.info(f"[COPY_TRADE_RECORDER] [{wallet[:6]}] {ev['tipo']} {ev['side']} {coin} {ev['size_prev']} -> {ev['size']}")
+                    await self.processar_estado(wallet, prev, curr, ts)
                     prev = curr
                 except Exception as e:
-                    logging.error(f"[COPY_TRADE_RECORDER] [{wallet[:6]}] {e}")
+                    logging.error(f"[{wallet[:6]}] {e}")
                     await asyncio.sleep(5)
         finally:
             await client.close()
@@ -163,9 +199,9 @@ class CopyTradeRecorder:
         escolhidas = await self.registar_leaderboard()
         self.wallets = WALLETS_FIXAS or escolhidas
         if not self.wallets:
-            logging.info("[COPY_TRADE_RECORDER] Nenhuma carteira cumpre os critérios.")
+            logging.info("Nenhuma carteira cumpre os critérios.")
             return
-        logging.info(f"[COPY_TRADE_RECORDER] A gravar: {self.wallets}", )
+        logging.info(f"A gravar: {self.wallets}")
         await asyncio.gather(self.poll_mids(), self.snapshot_loop(), self.leaderboard_loop(),
                              *[self.watch_wallet(w) for w in self.wallets])
 
@@ -174,4 +210,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(CopyTradeRecorder().run())
     except KeyboardInterrupt:
-        logging.info("\n [COPY_TRADE_RECORDER] Gravação interrompida.")
+        logging.error("\nGravação interrompida.")

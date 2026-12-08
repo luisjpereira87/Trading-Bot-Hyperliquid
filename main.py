@@ -1,4 +1,5 @@
 # trading_bot/main.py
+from claude.copytrade_live import CopyTradeLive
 from claude.copytrade_recorder import CopyTradeRecorder
 
 try:
@@ -82,11 +83,15 @@ async def run_bot():
         except Exception as e:
             logging.critical(f"🚨 Erro fatal no bot {bot_instance.exchange_name}: {e}", exc_info=True)
 
+
+    copy_trade_live = CopyTradeLive()
+    executor, seguidor, callback = copy_trade_live.montar("", "")
+
     # 3. Rodar ambos simultaneamente com proteção
     await asyncio.gather(
         #safe_run(nado_bot),
-        safe_run(hl_bot),
-        CopyTradeRecorder().run()
+        #safe_run(hl_bot),
+        CopyTradeRecorder(callback).run()
     )
 
 
