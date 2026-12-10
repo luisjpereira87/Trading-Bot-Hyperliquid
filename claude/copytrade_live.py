@@ -25,10 +25,10 @@ LIMITES = eh.Limites(max_notional_trade=20, max_exposicao_total=60, max_posicoes
 
 class CopyTradeLive:
 
-
     def montar(self, ex, executar):
         executor = eh.ExecutorHL(ex, dry_run=not executar, limites=LIMITES)
-        seguidor = eh.SeguidorDeEventos(executor, notional=NOTIONAL, sl_pct=SL_PCT, tp_pct=TP_PCT, leverage=LEVERAGE, moedas=MOEDAS)
+        seguidor = eh.SeguidorDeEventos(executor, notional=NOTIONAL, sl_pct=SL_PCT, tp_pct=TP_PCT, leverage=LEVERAGE,
+                                        moedas=MOEDAS)
 
         async def callback(ev):
             if ev["symbol"] not in ex.markets:
@@ -37,14 +37,18 @@ class CopyTradeLive:
             executor._log("evento_recebido", evento=ev["tipo"], symbol=ev["symbol"], wallet=ev["wallet"][:8],
                           atraso_ms=int(time.time() * 1000) - ev["ts"])
             await seguidor.on_event(ev)
-        return executor, seguidor, callback
 
+        return executor, seguidor, callback
 
     async def simular(self, callback, pausa_s=10):
         base = {"symbol": "SOL/USDC:USDC", "coin": "SOL", "wallet": "0xSIMULADA00", "side": "long"}
-        for tipo, antes, depois in (("abrir", 0, 10), ("reduzir", 10, 5), ("fechar", 5, 0)):
+        for i, (tipo, antes, depois) in enumerate((("abrir", 0, 10), ("reduzir", 10, 5), ("fechar", 5, 0)), 1):
+            logging.info(f"▶ evento simulado {i}/3: {tipo}")
             await callback({**base, "tipo": tipo, "size_prev": antes, "size": depois, "ts": int(time.time() * 1000)})
+            if i < 3:
+                logging.info(f"⏳ a aguardar {pausa_s} s antes do próximo evento…")
             await asyncio.sleep(pausa_s)
+        logging.info("✔ simulação concluída: confirma na interface da testnet que não sobra posição nem ordens")
 
     async def run(self):
         ex = eh.criar_exchange(testnet=True)  # SÓ testnet: este ficheiro não tem opção de mainnet
@@ -68,6 +72,8 @@ logging.basicConfig(
     ]
 )
 
+
+
 async def main(executar, sim):
     ex = eh.criar_exchange(testnet=True)             # SÓ testnet: este ficheiro não tem opção de mainnet
     try:
@@ -78,7 +84,11 @@ async def main(executar, sim):
         if sim:
             await copy_trade_live.simular(callback)
         else:
-            await rec.CopyTradeRecorder(callback=callback).run()
+            recorder = rec.CopyTradeRecorder(callback=callback)
+            async def estado():
+                return executor.resumo()
+            recorder.extra_status = estado
+            await recorder.run()
     finally:
         await ex.close()
 

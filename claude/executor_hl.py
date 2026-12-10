@@ -20,11 +20,9 @@ import logging
 import os
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass
 
-from dotenv import load_dotenv
-
-load_dotenv()
 
 @dataclass
 class Limites:
@@ -51,9 +49,18 @@ class ExecutorHL:
         self.ex, self.dry_run, self.lim = exchange, dry_run, limites or Limites()
         self.kill_file, self.log_file, self.max_lev_ativo = kill_file, log_file, max_leverage_ativo
         self.locks, self.ultimo, self.protecoes, self.equity_inicio = {}, {}, {}, None
+        self.contadores = Counter()
 
     # ------------------------------------------------------------------ utilitários
+    def resumo(self):
+        c = self.contadores
+        erros = sum(v for k, v in c.items() if k.startswith("erro"))
+        return (f"executor [{'DRY-RUN' if self.dry_run else 'ORDENS REAIS'}]: abertas {c['protecoes_ok'] + c['dry_run_abrir']} | "
+                f"recusadas {c['recusado']} | ignoradas {c['reducao_ignorada_abaixo_do_minimo']} | erros {erros} | "
+                f"emergência {c['fecho_de_emergencia']}")
+
     def _log(self, tipo, **kw):
+        self.contadores[tipo] += 1
         reg = {"ts": int(time.time() * 1000), "tipo": tipo, "dry_run": self.dry_run, **kw}
         os.makedirs(os.path.dirname(self.log_file) or ".", exist_ok=True)
         with open(self.log_file, "a") as f:
@@ -144,6 +151,8 @@ class ExecutorHL:
             if self.dry_run:
                 self._log("dry_run_abrir", symbol=symbol, side=side, amount=amount, mid=mid, sl=sl_px, tp=tp_px, leverage=leverage)
                 return {"ok": True, "dry_run": True, "amount": amount, "sl": sl_px, "tp": tp_px}
+            if not await self._cancelar_ordens(symbol):       # ordens SL/TP antigas poderiam "confirmar" proteções falsas
+                return {"ok": False, "motivo": "há ordens antigas nesta moeda que não consegui cancelar"}
             try:
                 await self.ex.set_leverage(leverage, symbol, {"marginMode": "isolated"})
             except Exception as e:
@@ -182,6 +191,19 @@ class ExecutorHL:
             self.protecoes[symbol] = (side, sl_px, tp_px)
             return {"ok": True, "entry": entry, "size": size, "sl": sl_px, "tp": tp_px}
 
+    async def _cancelar_ordens(self, symbol):
+        """Cancela as ordens abertas da moeda UMA A UMA (cancel_all_orders não existe na Hyperliquid via ccxt)
+        e confirma que não sobra nenhuma (ordens SL/TP órfãs seriam perigosas numa posição futura)."""
+        for o in await self.ex.fetch_open_orders(symbol):
+            try:
+                await self.ex.cancel_order(o["id"], symbol)
+            except Exception as e:
+                self._log("erro_cancelar_ordem", symbol=symbol, id=o.get("id"), erro=str(e))
+        restantes = await self.ex.fetch_open_orders(symbol)
+        if restantes:
+            self._log("ORDENS_POR_CANCELAR_VERIFICA_NA_INTERFACE", symbol=symbol, n=len(restantes))
+        return not restantes
+
     async def _colocar_protecoes(self, symbol, side, size, sl_px, tp_px):
         saida = "sell" if side == "long" else "buy"
         sl_px = float(self.ex.price_to_precision(symbol, sl_px))
@@ -189,7 +211,7 @@ class ExecutorHL:
         for tentativa in range(2):
             try:
                 if tentativa:
-                    await self.ex.cancel_all_orders(symbol)       # limpa antes de repetir (evita duplicados)
+                    await self._cancelar_ordens(symbol)           # limpa antes de repetir (evita duplicados)
                 await self.ex.create_order(symbol, "market", saida, size, sl_px, {"reduceOnly": True, "stopLossPrice": sl_px})
                 if tp_px:
                     await self.ex.create_order(symbol, "market", saida, size, tp_px, {"reduceOnly": True, "takeProfitPrice": tp_px})
@@ -225,6 +247,11 @@ class ExecutorHL:
         amount = float(self.ex.amount_to_precision(symbol, size * min(1.0, fraction)))
         lado = "sell" if pos["side"] == "long" else "buy"
         mid = await self._mid(symbol)
+        minimo = ((((getattr(self.ex, "markets", None) or {}).get(symbol) or {}).get("limits") or {}).get("cost") or {}).get("min") or 10.0
+        if fraction < 0.999 and (amount * mid < minimo or (size - amount) * mid < minimo):
+            self._log("reducao_ignorada_abaixo_do_minimo", symbol=symbol, valor_reducao=round(amount * mid, 2),
+                      valor_restante=round((size - amount) * mid, 2), minimo=minimo)
+            return {"ok": True, "ignorada": True}
         if self.dry_run:
             self._log("dry_run_fechar", symbol=symbol, amount=amount, fraction=fraction)
             return {"ok": True, "dry_run": True}
@@ -235,7 +262,7 @@ class ExecutorHL:
             return {"ok": False, "motivo": str(e)}
         if fraction >= 0.999:
             try:
-                await self.ex.cancel_all_orders(symbol)
+                await self._cancelar_ordens(symbol)
             except Exception as e:
                 self._log("erro_cancelar", symbol=symbol, erro=str(e))
             self.protecoes.pop(symbol, None)
@@ -243,7 +270,7 @@ class ExecutorHL:
             side, sl_px, tp_px = self.protecoes[symbol]
             restante = await self._posicao(symbol)
             if restante:
-                await self.ex.cancel_all_orders(symbol)
+                await self._cancelar_ordens(symbol)
                 if not await self._colocar_protecoes(symbol, side, float(restante["contracts"]), sl_px, tp_px):
                     await self._fechar_ja(symbol, "proteções do restante não confirmadas")
         return {"ok": True}
