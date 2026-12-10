@@ -25,7 +25,7 @@ N_CARTEIRAS, JANELA, MIN_ROI, MAX_ROI, MIN_SALDO = 3, "month", 2.0, 10.0, 10_000
 MIDS_INTERVAL = 10              # segundos
 SNAPSHOT_INTERVAL = 900         # segundos
 LEADERBOARD_INTERVAL = 86_400   # segundos
-HEARTBEAT_S = 60                # linha de estado "♥" de 60 em 60 s
+HEARTBEAT_S = 900                # linha de estado "♥" de 60 em 60 s
 STALE_WS_S = 300                # avisa se uma carteira não enviar nada durante 5 min
 
 
