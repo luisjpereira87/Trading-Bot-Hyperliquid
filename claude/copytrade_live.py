@@ -31,7 +31,7 @@ class CopyTradeLive:
                                         moedas=MOEDAS)
 
         async def callback(ev):
-            if ev["symbol"] not in ex.markets:
+            if ev["symbol"] not in ex:
                 executor._log("ignorado_sem_mercado_na_testnet", symbol=ev["symbol"])
                 return
             executor._log("evento_recebido", evento=ev["tipo"], symbol=ev["symbol"], wallet=ev["wallet"][:8],
@@ -55,10 +55,14 @@ class CopyTradeLive:
         try:
             await ex.load_markets()
             copy_trade_live = CopyTradeLive()
-            executor, seguidor, callback = copy_trade_live.montar(ex, "")
+            executor, seguidor, callback = copy_trade_live.montar(ex, False)
             logging.info(
                 f"{'ENVIA ORDENS para a TESTNET baleias reais'}")
-            await rec.CopyTradeRecorder(callback=callback).run()
+            recorder = rec.CopyTradeRecorder(callback=callback)
+            async def estado():
+                return executor.resumo()
+            recorder.extra_status = estado
+            await recorder.run()
         finally:
             await ex.close()
 
