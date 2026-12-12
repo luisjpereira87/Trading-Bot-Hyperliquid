@@ -31,7 +31,7 @@ class CopyTradeLive:
                                         moedas=MOEDAS)
 
         async def callback(ev):
-            if ev["symbol"] not in ex:
+            if ev["symbol"] not in (getattr(ex, "markets", None) or {}):
                 executor._log("ignorado_sem_mercado_na_testnet", symbol=ev["symbol"])
                 return
             executor._log("evento_recebido", evento=ev["tipo"], symbol=ev["symbol"], wallet=ev["wallet"][:8],
@@ -54,6 +54,7 @@ class CopyTradeLive:
         ex = eh.criar_exchange(testnet=True)  # SÓ testnet: este ficheiro não tem opção de mainnet
         try:
             await ex.load_markets()
+
             copy_trade_live = CopyTradeLive()
             executor, seguidor, callback = copy_trade_live.montar(ex, False)
             logging.info(
