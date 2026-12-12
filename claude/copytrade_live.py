@@ -56,7 +56,7 @@ class CopyTradeLive:
             await ex.load_markets()
 
             copy_trade_live = CopyTradeLive()
-            executor, seguidor, callback = copy_trade_live.montar(ex, False)
+            executor, seguidor, callback = copy_trade_live.montar(ex, True)
             logging.info(
                 f"{'ENVIA ORDENS para a TESTNET baleias reais'}")
             recorder = rec.CopyTradeRecorder(callback=callback)
