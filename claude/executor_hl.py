@@ -285,6 +285,7 @@ class SeguidorDeEventos:
     async def on_event(self, ev):
         sym, tipo = ev["symbol"], ev["tipo"]
         if self.moedas and ev.get("coin") not in self.moedas:
+            logging.info(f"Moeda: {ev.get("coin")} inválida")
             return
         if tipo == "abrir":
             r = await self.ex.abrir(sym, ev["side"], self.notional, self.sl_pct, self.tp_pct, self.lev)
