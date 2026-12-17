@@ -29,6 +29,14 @@ HEARTBEAT_S = 900                # linha de estado "♥" de 60 em 60 s
 STALE_WS_S = 300                # avisa se uma carteira não enviar nada durante 5 min
 
 
+log = logging.getLogger("copytrade")
+
+def eh_reconexao(e):
+    """O servidor fecha ligações periodicamente (código 1000): é uma reconexão normal, não um erro."""
+    txt = str(e)
+    return "Connection closed" in txt or "closing code 1000" in txt
+
+
 def _hms(seg):
     seg = int(seg)
     return f"{seg // 3600}h{(seg % 3600) // 60:02d}m{seg % 60:02d}s"
@@ -107,12 +115,15 @@ class CopyTradeRecorder:
         self.callback = callback
         self.t0, self.msgs, self.ultima_msg = time.time(), {}, {}
         self.n_eventos, self.n_erros, self.mids_ok, self.extra_status = 0, 0, None, None
+        self.n_reconexoes = 0
 
     async def _chamar(self, ev):
         try:
             await self.callback(ev)
         except Exception as e:
-            logging.error(f"callback: {e}")
+            self.n_erros += 1
+            self._cb_erros = getattr(self, "_cb_erros", 0) + 1
+            log.error(f"callback: {e}", exc_info=self._cb_erros <= 3)      # traceback completo nas 3 primeiras vezes
 
     async def processar_estado(self, wallet, prev, curr, ts):
         """Compara dois estados de posições, grava os eventos e avisa o callback. Devolve os eventos."""
@@ -124,7 +135,7 @@ class CopyTradeRecorder:
             mid = self.last_mids.get(coin)
             ev.update({"ts": ts, "wallet": wallet, "coin": coin, "mid": float(mid) if mid else None})
             _append("eventos.jsonl", ev)
-            logging.info(f"[{wallet[:6]}] {ev['tipo']} {ev['side']} {coin} {ev['size_prev']} -> {ev['size']}")
+            log.info(f"[{wallet[:6]}] {ev['tipo']} {ev['side']} {coin} {ev['size_prev']} -> {ev['size']}")
             for espera in (0, 30):
                 asyncio.create_task(self.registar_ordens(wallet, f"evento:{ev['tipo']}:{coin}", espera))
             if self.callback:
@@ -146,7 +157,7 @@ class CopyTradeRecorder:
             _append("ordens.jsonl", {"ts": int(time.time() * 1000), "wallet": wallet, "motivo": motivo,
                                      "ordens": filtrar_triggers(ordens)})
         except Exception as e:
-            logging.error(f"ordens [{wallet[:6]}]: {e}")
+            log.error(f"ordens [{wallet[:6]}]: {e}")
 
     async def registar_leaderboard(self):
         import requests
@@ -169,7 +180,7 @@ class CopyTradeRecorder:
                     _append("mids.jsonl", {"ts": int(time.time() * 1000), "mids": sel})
             except Exception as e:
                 self.n_erros += 1
-                logging.error(f"mids: {e}")
+                log.error(f"mids: {e}")
             await asyncio.sleep(MIDS_INTERVAL)
 
     async def heartbeat(self):
@@ -182,20 +193,20 @@ class CopyTradeRecorder:
             mids = (ag - self.mids_ok) if self.mids_ok else None
             partes = [f"♥ {time.strftime('%H:%M:%S')}", f"a correr há {_hms(ag - self.t0)}", f"carteiras {len(self.wallets)}",
                       f"msgs {sum(self.msgs.values())} (última há {_fmt(ult)})", f"eventos {self.n_eventos}",
-                      f"erros {self.n_erros}", f"mids há {_fmt(mids)}", f"moedas {len(self.tracked)}"]
+                      f"erros {self.n_erros}", f"reconexões {self.n_reconexoes}", f"mids há {_fmt(mids)}", f"moedas {len(self.tracked)}"]
             if self.extra_status:
                 try:
                     partes.append(await self.extra_status())
                 except Exception as e:
                     partes.append(f"estado do executor: erro {e}")
-            logging.info(" | ".join(partes))
+            log.info(" | ".join(partes))
             if mids is None or mids > 3 * MIDS_INTERVAL:
-                logging.info(f"⚠ preços mid sem atualização há {_fmt(mids)}: a ligação REST pode ter parado")
+                log.warning(f"⚠ preços mid sem atualização há {_fmt(mids)}: a ligação REST pode ter parado")
             for w in self.wallets:
                 u = self.ultima_msg.get(w)
                 if u is None or ag - u > STALE_WS_S:
                     quando = "desde o arranque" if u is None else f"há {_hms(ag - u)}"
-                    logging.info(f"⚠ [{w[:6]}] sem mensagens {quando} (pode ser normal se o WebSocket só emite com alterações; "
+                    log.warning(f"⚠ [{w[:6]}] sem mensagens {quando} (pode ser normal se o WebSocket só emite com alterações; "
                           f"se persistir, reinicia)")
             if ag - ultimo_ficheiro >= 600:                    # no ficheiro, de 10 em 10 min
                 ultimo_ficheiro = ag
@@ -215,7 +226,7 @@ class CopyTradeRecorder:
             try:
                 await self.registar_leaderboard()
             except Exception as e:
-                logging.error(f"leaderboard: {e}")
+                log.error(f"leaderboard: {e}")
 
     async def watch_wallet(self, wallet):
         import ccxt.pro as ccxtpro
@@ -234,14 +245,19 @@ class CopyTradeRecorder:
                         for sym in curr:
                             self.tracked.add(sym.split("/")[0])
                         _append("snapshots.jsonl", {"ts": ts, "wallet": wallet, "posicoes": curr})
-                        logging.info(f"[{wallet[:6]}] estado inicial: {len(curr)} posições abertas ({', '.join(c.split('/')[0] for c in curr) or '—'})")
+                        log.info(f"[{wallet[:6]}] estado inicial: {len(curr)} posições abertas ({', '.join(c.split('/')[0] for c in curr) or '—'})")
                         continue
                     await self.processar_estado(wallet, prev, curr, ts)
                     prev = curr
                 except Exception as e:
-                    self.n_erros += 1
-                    logging.error(f"[{wallet[:6]}] erro: {e} (nova tentativa em 5 s)")
-                    await asyncio.sleep(5)
+                    if eh_reconexao(e):
+                        self.n_reconexoes += 1
+                        log.warning(f"[{wallet[:6]}] ligação fechada pelo servidor: a reconectar")
+                        await asyncio.sleep(1)
+                    else:
+                        self.n_erros += 1
+                        log.error(f"[{wallet[:6]}] erro: {e} (nova tentativa em 5 s)")
+                        await asyncio.sleep(5)
         finally:
             await client.close()
 
@@ -249,9 +265,9 @@ class CopyTradeRecorder:
         escolhidas = await self.registar_leaderboard()
         self.wallets = WALLETS_FIXAS or escolhidas
         if not self.wallets:
-            logging.info("Nenhuma carteira cumpre os critérios.")
+            log.warning("Nenhuma carteira cumpre os critérios.")
             return
-        logging.info(f"A gravar: {self.wallets}")
+        log.info(f"A gravar: {self.wallets}", )
         await asyncio.gather(self.poll_mids(), self.snapshot_loop(), self.leaderboard_loop(), self.heartbeat(),
                              *[self.watch_wallet(w) for w in self.wallets])
 
@@ -260,4 +276,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(CopyTradeRecorder().run())
     except KeyboardInterrupt:
-        logging.error("\nGravação interrompida.")
+        print("\nGravação interrompida.")

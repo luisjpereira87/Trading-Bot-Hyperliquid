@@ -24,6 +24,8 @@ from collections import Counter
 from dataclasses import dataclass
 
 
+log = logging.getLogger("copytrade")
+
 @dataclass
 class Limites:
     max_notional_trade: float = 50.0        # USDC por posição
@@ -46,16 +48,27 @@ def liquidation_distance(leverage, max_leverage, side=1):
 class ExecutorHL:
     def __init__(self, exchange, dry_run=True, limites=None, kill_file="STOP", log_file="dados_copytrade/execucao.jsonl",
                  max_leverage_ativo=20.0):
+        faltam = [a for a in ("create_order", "fetch_open_orders", "fetch_positions", "fetch_ticker") if not hasattr(exchange, a)]
+        if faltam:
+            raise TypeError(f"ExecutorHL precisa de um objeto exchange do ccxt, mas recebeu {type(exchange).__name__} "
+                            f"({str(exchange)[:40]!r}): faltam {faltam}. Verifica os argumentos de ExecutorHL(...)/montar(...).")
         self.ex, self.dry_run, self.lim = exchange, dry_run, limites or Limites()
         self.kill_file, self.log_file, self.max_lev_ativo = kill_file, log_file, max_leverage_ativo
         self.locks, self.ultimo, self.protecoes, self.equity_inicio = {}, {}, {}, None
         self.contadores = Counter()
+        if not self.dry_run and not getattr(exchange, "isSandboxModeEnabled", False):
+            log.warning("ATENÇÃO: o executor vai enviar ordens para a MAINNET (dinheiro real).")
 
     # ------------------------------------------------------------------ utilitários
+    def modo(self):
+        if self.dry_run:
+            return "DRY-RUN"
+        return "TESTNET" if getattr(self.ex, "isSandboxModeEnabled", False) else "MAINNET: DINHEIRO REAL"
+
     def resumo(self):
         c = self.contadores
         erros = sum(v for k, v in c.items() if k.startswith("erro"))
-        return (f"executor [{'DRY-RUN' if self.dry_run else 'ORDENS REAIS'}]: abertas {c['protecoes_ok'] + c['dry_run_abrir']} | "
+        return (f"executor [{self.modo()}]: abertas {c['protecoes_ok'] + c['dry_run_abrir']} | "
                 f"recusadas {c['recusado']} | ignoradas {c['reducao_ignorada_abaixo_do_minimo']} | erros {erros} | "
                 f"emergência {c['fecho_de_emergencia']}")
 
@@ -65,7 +78,9 @@ class ExecutorHL:
         os.makedirs(os.path.dirname(self.log_file) or ".", exist_ok=True)
         with open(self.log_file, "a") as f:
             f.write(json.dumps(reg, default=str) + "\n")
-        logging.info(f"[exec] {tipo} {kw}")
+        nivel = (log.error if tipo.startswith("erro") or tipo.startswith("ORDENS_POR_CANCELAR") else
+                 log.warning if tipo in ("recusado", "fecho_de_emergencia", "reducao_ignorada_abaixo_do_minimo") else log.info)
+        nivel(f"[exec] {tipo} {kw}")
 
     def _lock(self, symbol):
         return self.locks.setdefault(symbol, asyncio.Lock())
@@ -277,31 +292,53 @@ class ExecutorHL:
 
 
 class SeguidorDeEventos:
-    """Liga os eventos do gravador (abrir/reduzir/fechar/inverter) ao executor. Aumentos são ignorados."""
+    """Liga os eventos do gravador (abrir/reduzir/fechar/inverter) ao executor. Aumentos são ignorados.
+    - Os eventos de uma moeda são tratados UM DE CADA VEZ e por ordem (um 'fechar' que chega enquanto a abertura ainda
+      está em curso espera por ela, em vez de ser ignorado).
+    - Cada posição nossa tem uma carteira 'dona': só os eventos dessa carteira a mexem (duas baleias na mesma moeda
+      não se atropelam). A inversão da dona fecha e reabre; a inversão de outra carteira é ignorada."""
     def __init__(self, executor, notional=20.0, sl_pct=0.02, tp_pct=0.04, leverage=3, moedas=None):
         self.ex, self.notional, self.sl_pct, self.tp_pct, self.lev, self.moedas = executor, notional, sl_pct, tp_pct, leverage, moedas
-        self.nossas = set()
+        self.dono, self.locks = {}, {}
+
+    @property
+    def nossas(self):
+        return set(self.dono)
 
     async def on_event(self, ev):
-        sym, tipo = ev["symbol"], ev["tipo"]
         if self.moedas and ev.get("coin") not in self.moedas:
-            logging.info(f"Moeda: {ev.get("coin")} inválida")
             return
+        async with self.locks.setdefault(ev["symbol"], asyncio.Lock()):
+            await self._tratar(ev)
+
+    async def _abrir(self, sym, ev):
+        r = await self.ex.abrir(sym, ev["side"], self.notional, self.sl_pct, self.tp_pct, self.lev)
+        if r.get("ok"):
+            self.dono[sym] = ev.get("wallet")
+
+    async def _tratar(self, ev):
+        sym, tipo, w = ev["symbol"], ev["tipo"], ev.get("wallet")
+        if sym in self.dono and not self.ex.dry_run and not await self.ex._posicao(sym):
+            self.dono.pop(sym)                                   # a posição fechou por SL/TP: a "dona" já não conta
+        dono = self.dono.get(sym)
         if tipo == "abrir":
-            r = await self.ex.abrir(sym, ev["side"], self.notional, self.sl_pct, self.tp_pct, self.lev)
-            if r.get("ok"):
-                self.nossas.add(sym)
-        elif sym in self.nossas and tipo == "reduzir":
+            if dono:
+                self.ex._log("ignorado_moeda_ja_seguida", symbol=sym, dona=str(dono)[:8], evento_de=str(w)[:8])
+            else:
+                await self._abrir(sym, ev)
+        elif tipo == "inverter":
+            if dono and dono != w:
+                self.ex._log("ignorado_moeda_ja_seguida", symbol=sym, dona=str(dono)[:8], evento_de=str(w)[:8])
+                return
+            if dono:
+                await self.ex.fechar(sym, 1.0)
+                self.dono.pop(sym, None)
+            await self._abrir(sym, ev)                           # a inversão é uma entrada nova na direção contrária
+        elif dono is not None and dono == w and tipo == "reduzir":
             await self.ex.fechar(sym, (ev["size_prev"] - ev["size"]) / ev["size_prev"])
-        elif sym in self.nossas and tipo == "fechar":
+        elif dono is not None and dono == w and tipo == "fechar":
             await self.ex.fechar(sym, 1.0)
-            self.nossas.discard(sym)
-        elif sym in self.nossas and tipo == "inverter":
-            await self.ex.fechar(sym, 1.0)
-            self.nossas.discard(sym)
-            r = await self.ex.abrir(sym, ev["side"], self.notional, self.sl_pct, self.tp_pct, self.lev)
-            if r.get("ok"):
-                self.nossas.add(sym)
+            self.dono.pop(sym, None)
 
 
 def criar_exchange(testnet=True):
@@ -325,17 +362,17 @@ def criar_exchange(testnet=True):
 async def _selftest(executar, mainnet):
     """Teste de ponta a ponta com tamanho mínimo: abre, confirma SL/TP, espera e fecha."""
     if mainnet and os.environ.get("CONFIRMO_DINHEIRO_REAL") != "sim":
-        logging.info("Mainnet exige CONFIRMO_DINHEIRO_REAL=sim no ambiente. Abortado.")
+        print("Mainnet exige CONFIRMO_DINHEIRO_REAL=sim no ambiente. Abortado.")
         return
     ex = criar_exchange(testnet=not mainnet)
     try:
         await ex.load_markets()
         executor = ExecutorHL(ex, dry_run=not executar)
         r = await executor.abrir("SOL/USDC:USDC", "long", notional=15.0, sl_pct=0.03, tp_pct=0.03, leverage=3)
-        logging.info("abrir ->", r)
+        print("abrir ->", r)
         if r.get("ok") and not r.get("dry_run"):
             await asyncio.sleep(10)
-            logging.info("fechar ->", await executor.fechar("SOL/USDC:USDC"))
+            print("fechar ->", await executor.fechar("SOL/USDC:USDC"))
     finally:
         await ex.close()
 
@@ -347,4 +384,4 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "selftest":
         asyncio.run(_selftest("--exec" in sys.argv, "--mainnet" in sys.argv))
     else:
-        logging.info(__doc__)
+        print(__doc__)

@@ -223,37 +223,71 @@ def eventos_de_fills(fills, wallet, agrupar_s=AGRUPAR_S):
     return sorted(eventos, key=lambda e: e["ts"])
 
 
-def candles_1m(coin, t0, t1, cache_dir=DATA_DIR):
-    """Velas de 1 min (Binance, par COIN/USDT) entre t0 e t1, com cache em disco. NÃO testado com rede aqui.
-    Moedas que a Binance não lista ficam sem preço (os eventos delas são contados como 'sem preço')."""
-    import asyncio
-    os.makedirs(cache_dir, exist_ok=True)
+MAX_DIAS_RETRO = 14                       # só analisa os eventos dos últimos N dias (None = todos): limita o download
+
+
+def _janelas(ts, ini=120_000, fim=720_000, gap=300_000):
+    """Intervalos [t-2 min, t+12 min] à volta de cada evento, fundidos quando se tocam (ou ficam a < 5 min)."""
+    ws = []
+    for t in sorted(ts):
+        a, b = t - ini, t + fim
+        if ws and a <= ws[-1][1] + gap:
+            ws[-1][1] = max(ws[-1][1], b)
+        else:
+            ws.append([a, b])
+    return [(a // 60_000 * 60_000, b // 60_000 * 60_000) for a, b in ws]
+
+
+def _cache_candles(coin, cache_dir):
     caminho = os.path.join(cache_dir, f"candles1m_{coin}.json")
-    velas = {int(c[0]): c for c in json.load(open(caminho))} if os.path.exists(caminho) else {}
-    if not velas or min(velas) > t0 or max(velas) < t1:
-        async def baixar():
-            from ccxt.async_support import binance
-            ex = binance({"enableRateLimit": True})
-            try:
-                await ex.load_markets()
-                if f"{coin}/USDT" not in ex.markets:
-                    return []
-                out, since = [], t0 - 120_000
-                while since < t1 + 3_600_000:
+    return caminho, ({int(c[0]): c for c in json.load(open(caminho))} if os.path.exists(caminho) else {})
+
+
+async def baixar_candles_varias(pedidos, cache_dir=DATA_DIR, exchange_factory=None, log=print, margem_ini=120_000, margem_fim=720_000):
+    """Descarrega (Binance, COIN/USDT) só as velas de 1 min que faltam, com UMA ligação para todas as moedas.
+    Para cada moeda escolhe entre janelas à volta dos eventos e o intervalo completo, o que tiver menos pedidos.
+    NÃO testado com a rede real aqui (testado com uma exchange simulada)."""
+    import math
+    os.makedirs(cache_dir, exist_ok=True)
+    if exchange_factory is None:
+        from ccxt.async_support import binance
+        exchange_factory = lambda: binance({"enableRateLimit": True})
+    ex = exchange_factory()
+    try:
+        await ex.load_markets()
+        for coin, ts in sorted(pedidos.items()):
+            caminho, velas = _cache_candles(coin, cache_dir)
+            if f"{coin}/USDT" not in ex.markets:
+                log(f"[{coin}] sem par {coin}/USDT na Binance: eventos desta moeda ficam sem preço")
+                continue
+            janelas = _janelas(ts, ini=margem_ini, fim=margem_fim)
+            req_j = sum(math.ceil(((b - a) / 60_000 + 1) / 1000) for a, b in janelas)
+            req_full = math.ceil(((janelas[-1][1] - janelas[0][0]) / 60_000 + 1) / 1000)
+            usar = janelas if req_j < req_full else [(janelas[0][0], janelas[-1][1])]
+            n_req = 0
+            for a, b in usar:
+                if all(m in velas for m in range(a, b + 1, 60_000)):
+                    continue
+                since = a
+                while since <= b:
                     lote = await ex.fetch_ohlcv(f"{coin}/USDT", "1m", since=since, limit=1000)
+                    n_req += 1
                     if not lote:
                         break
-                    out += lote
-                    since = lote[-1][0] + 60_000
+                    for c in lote:
+                        velas[int(c[0])] = c
+                    since = int(lote[-1][0]) + 60_000
                     if len(lote) < 1000:
                         break
-                return out
-            finally:
-                await ex.close()
-        for c in asyncio.run(baixar()):
-            velas[int(c[0])] = c
-        json.dump([velas[k] for k in sorted(velas)], open(caminho, "w"))
-    return velas
+            json.dump([velas[k] for k in sorted(velas)], open(caminho, "w"))
+            log(f"[{coin}] {len(ts)} eventos | {len(usar)} {'janelas' if usar is janelas else 'intervalo completo'} | {n_req} pedidos")
+    finally:
+        await ex.close()
+
+
+def candles_1m(coin, t0, t1, cache_dir=DATA_DIR):
+    """Lê as velas de 1 min já em cache (ver baixar_candles_varias)."""
+    return _cache_candles(coin, cache_dir)[1]
 
 
 def preco_candles(velas, t_ms):
@@ -265,10 +299,15 @@ def preco_candles(velas, t_ms):
     return c[1] + (c[4] - c[1]) * (t_ms - m) / 60_000
 
 
-def executar_retro(carteiras, buscar=buscar_fills, candles=candles_1m, atrasos=ATRASOS_RETRO_S):
+def executar_retro(carteiras, buscar=buscar_fills, candles=candles_1m, atrasos=ATRASOS_RETRO_S, max_dias=None):
+    import asyncio, time
+    t_ini = time.time()
+    max_dias = MAX_DIAS_RETRO if max_dias is None else max_dias
     todos, resumo = [], {}
     for w in carteiras:
+        logging.info(f"A buscar fills de {w[:8]}… ", end="", flush=True)
         fills = buscar(w)
+        logging.info(f"{len(fills)} fills")
         ev = eventos_de_fills(fills, w)
         todos += ev
         if fills:
@@ -278,14 +317,24 @@ def executar_retro(carteiras, buscar=buscar_fills, candles=candles_1m, atrasos=A
     if not todos:
         logging.info("Sem fills. Confirma as carteiras e a ligação.")
         return
+    if max_dias:
+        corte = max(e["ts"] for e in todos) - max_dias * 86_400_000
+        antes = len(todos)
+        todos = [e for e in todos if e["ts"] >= corte]
+        logging.info(f"Só os últimos {max_dias} dias: {len(todos)} de {antes} eventos (para limitar o download de velas)")
     logging.info("CARTEIRAS (últimos fills disponíveis)")
     for w, (nf, dias, pnl, ne) in resumo.items():
         logging.info(f"  {w[:8]}…  {nf} fills em {dias:.1f} dias | PnL realizado líquido da carteira {pnl:>+11,.0f} | {ne} eventos")
     logging.info("  (carteiras escolhidas pelo desempenho recente: o PnL acima já vem com viés de seleção)\n")
     velas = {}
+    if candles is candles_1m:
+        pedidos = {c: [e["ts"] for e in todos if e["coin"] == c] for c in {e["coin"] for e in todos}}
+        logging.info(f"A descarregar velas de 1 min de {len(pedidos)} moedas (só na 1.ª vez; fica em cache)…")
+        asyncio.run(baixar_candles_varias(pedidos))
     for coin in sorted({e["coin"] for e in todos}):
         ts = [e["ts"] for e in todos if e["coin"] == coin]
         velas[coin] = candles(coin, min(ts), max(ts) + 3_600_000)
+    logging.info(f"Dados prontos em {time.time() - t_ini:.0f} s.\n")
     def preco_fn(ev, t, atraso):
         if atraso == 0:
             return ev["mid"]                          # o preço a que a própria carteira executou (limite ideal)
@@ -419,8 +468,131 @@ def executar_sltp(carteiras, buscar_f=buscar_fills, buscar_o=buscar_ordens_histo
           "(a distância ao stop e ao alvo), não o preço exato.")
 
 
+# ---------------------------------------------------------------- comportamento: seguidor de tendência?
+def episodios_de_eventos(eventos):
+    """Episódios por carteira e moeda: começa em abrir/inverter e acaba em fechar/inverter."""
+    aberto, out = {}, []
+    for ev in sorted(eventos, key=lambda e: e["ts"]):
+        k = (ev["wallet"], ev["coin"])
+        if ev["tipo"] in ("fechar", "inverter") and k in aberto:
+            aberto.pop(k)["t1"] = ev["ts"]
+        if ev["tipo"] in ("abrir", "inverter"):
+            aberto[k] = {"wallet": ev["wallet"], "coin": ev["coin"], "t0": ev["ts"], "t1": None, "dir": 1 if ev["side"] == "long" else -1,
+                         "aumentos": 0}
+            out.append(aberto[k])
+        elif ev["tipo"] == "aumentar" and k in aberto:
+            aberto[k]["aumentos"] += 1
+    return out
+
+
+def _ret(velas, t_a, t_b, d):
+    pa, pb = preco_candles(velas, t_a), preco_candles(velas, t_b)
+    return None if pa is None or pb is None else d * (pb / pa - 1.0)
+
+
+def analisar_comportamento(episodios, velas_por_coin, prior_min=(15, 60, 240, 1440), fwd_min=(5, 60, 240, 1440), n_alea=300, seed=7):
+    """Para cada horizonte: retorno ANTES da entrada, alinhado com a direção (positivo = entrou depois de o preço andar
+    no seu sentido = seguidor de tendência) e retorno DEPOIS. Compara com datas aleatórias (mesma moeda e direção)."""
+    import random, statistics
+    rnd = random.Random(seed)
+    res = {"prior": {}, "fwd": {}}
+    janela = {}
+    for c, v in velas_por_coin.items():
+        ks = sorted(v)
+        janela[c] = (ks[0], ks[-1]) if ks else None
+    for tipo, horizontes, sinal in (("prior", prior_min, -1), ("fwd", fwd_min, 1)):
+        for h in horizontes:
+            obs = []
+            for ep in episodios:
+                v = velas_por_coin.get(ep["coin"])
+                if not v:
+                    continue
+                t = ep["t0"]
+                r = _ret(v, t - h * 60_000, t, ep["dir"]) if tipo == "prior" else _ret(v, t, t + h * 60_000, ep["dir"])
+                if r is not None:
+                    obs.append(r)
+            if len(obs) < 5:
+                continue
+            media = sum(obs) / len(obs)
+            nulos = []
+            for _ in range(n_alea):
+                xs = []
+                for ep in episodios:
+                    v, w = velas_por_coin.get(ep["coin"]), janela.get(ep["coin"])
+                    if not v or not w:
+                        continue
+                    lo, hi = w[0] + max(prior_min) * 60_000, w[1] - max(fwd_min) * 60_000
+                    if hi <= lo:
+                        continue
+                    t = rnd.uniform(lo, hi)
+                    r = _ret(v, t - h * 60_000, t, ep["dir"]) if tipo == "prior" else _ret(v, t, t + h * 60_000, ep["dir"])
+                    if r is not None:
+                        xs.append(r)
+                if xs:
+                    nulos.append(sum(xs) / len(xs))
+            p_alta = sum(1 for x in nulos if x >= media) / len(nulos) if nulos else float("nan")
+            res[tipo][h] = {"n": len(obs), "media": media, "mediana": statistics.median(obs), "pos": sum(1 for x in obs if x > 0) / len(obs),
+                            "alea": sum(nulos) / len(nulos) if nulos else float("nan"), "p_alta": p_alta}
+    return res
+
+
+def executar_comportamento(carteiras, buscar=buscar_fills, candles=candles_1m, max_dias=None):
+    import asyncio
+    for w in carteiras:
+        logging.info(f"\n=== {w[:8]}… ===")
+        eventos = eventos_de_fills(buscar(w), w)
+        if max_dias and eventos:
+            corte = max(e["ts"] for e in eventos) - max_dias * 86_400_000
+            eventos = [e for e in eventos if e["ts"] >= corte]
+        eps = episodios_de_eventos(eventos)
+        if len(eps) < 5:
+            logging.info(f"Só {len(eps)} episódios: poucos para concluir nada.")
+            continue
+        if candles is candles_1m:
+            pedidos = {c: [e["t0"] for e in eps if e["coin"] == c] for c in {e["coin"] for e in eps}}
+            asyncio.run(baixar_candles_varias(pedidos, margem_ini=1500 * 60_000, margem_fim=1500 * 60_000))
+        velas = {c: candles(c, 0, 0) for c in {e["coin"] for e in eps}}
+        dur = [(e["t1"] - e["t0"]) / 3_600_000 for e in eps if e["t1"]]
+        longs = sum(1 for e in eps if e["dir"] == 1)
+        logging.info(f"{len(eps)} episódios ({longs} long / {len(eps) - longs} short) | duração mediana {sorted(dur)[len(dur) // 2]:.1f} h | "
+              f"aumentos por episódio (média) {sum(e['aumentos'] for e in eps) / len(eps):.1f}")
+        r = analisar_comportamento(eps, velas)
+        logging.info(f"{'':>10} {'horizonte':>9} {'n':>4} {'média':>8} {'mediana':>8} {'%>0':>5} {'aleatório':>9} {'p (>=)':>7}")
+        for tipo, nome in (("prior", "ANTES  "), ("fwd", "DEPOIS ")):
+            for h, x in r[tipo].items():
+                lab = f"{h // 60}h" if h >= 60 else f"{h}m"
+                logging.info(f"{nome:>10} {lab:>9} {x['n']:4d} {100 * x['media']:+7.2f}% {100 * x['mediana']:+7.2f}% {x['pos']:5.0%} "
+                      f"{100 * x['alea']:+8.2f}% {x['p_alta']:7.2f}")
+        pri = [x for h, x in r["prior"].items() if h >= 60]
+        if sum(1 for x in pri if x["p_alta"] < 0.05) >= 2:
+            veredito = "SEGUIDOR DE TENDÊNCIA (entra depois de o preço andar no seu sentido, mais do que o acaso)"
+        elif sum(1 for x in pri if x["p_alta"] > 0.95) >= 2:
+            veredito = "CONTRÁRIA (entra contra o movimento recente, mais do que o acaso)"
+        else:
+            veredito = "SEM PADRÃO CLARO (ou amostra pequena)"
+        logging.info(f"Veredito pelo ANTES (>= 1h): {veredito}")
+    logging.info("\nLEITURA: 'ANTES' > 0 e p baixo = segue a tendência. 'DEPOIS' > 0 com p baixo = as entradas tiveram retorno acima do acaso "
+          "(antes de custos). Os episódios de uma mesma carteira não são independentes: trata p como indicativo.")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    handlers=[
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "sltp":
+    if len(sys.argv) > 1 and sys.argv[1] == "comportamento":
+        dias = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--dias=")), None)
+        carts = [a for a in sys.argv[2:] if not a.startswith("--")]
+        if not carts:
+            import requests
+            import copytrade_recorder as rec
+            rows = requests.get(rec.LEADERBOARD_URL, timeout=30).json().get("leaderboardRows", [])
+            carts = [w["address"] for w in rec.escolher_carteiras(rows)[0]]
+        executar_comportamento(carts, max_dias=dias)
+    elif len(sys.argv) > 1 and sys.argv[1] == "sltp":
         carts = sys.argv[2:]
         if not carts:
             import requests
@@ -429,13 +601,14 @@ if __name__ == "__main__":
             carts = [w["address"] for w in rec.escolher_carteiras(rows)[0]]
         executar_sltp(carts)
     elif len(sys.argv) > 1 and sys.argv[1] == "retro":
-        carts = sys.argv[2:]
+        dias = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--dias=")), None)
+        carts = [a for a in sys.argv[2:] if not a.startswith("--")]
         if not carts:
             import requests
             import copytrade_recorder as rec
             rows = requests.get(rec.LEADERBOARD_URL, timeout=30).json().get("leaderboardRows", [])
             carts = [w["address"] for w in rec.escolher_carteiras(rows)[0]]
             logging.info("Carteiras escolhidas pelo critério do teu bot:", carts)
-        executar_retro(carts)
+        executar_retro(carts, max_dias=dias)
     else:
         executar(sys.argv[1] if len(sys.argv) > 1 else DATA_DIR)
